@@ -1,8 +1,8 @@
 # metasocli
 
-当前版本为 `0.2.3`，对应 Git 标签 `v0.2.3`。可以用标签或完整提交号定位源码。[0.2.3 版本记录](docs/VERSION_0.2.3.md) · [0.2.2 版本记录](docs/VERSION_0.2.2.md) · [0.2.1 版本记录](docs/VERSION_0.2.1.md) · [0.2.0 版本记录](docs/VERSION_0.2.0.md) · [R3 视频容量与恢复](docs/VERSION_SNAPSHOT_20261109_CAPACITY_R3.md) · [一次视频流程](docs/VERSION_SNAPSHOT_20261107_VIDEO_RUN.md) · [一次换提示词](docs/VERSION_SNAPSHOT_20261107_PROMPT_REPLACEMENT.md) · [同 ID 换图](docs/VERSION_SNAPSHOT_20261107_IMAGE_REPLACEMENT.md)
+当前版本为 `0.2.4`。本版新增萤漫分段提交、按原任务取片和版本选择，并为创艺坊两个视频入口补齐参考图片直链。[0.2.4 版本记录](docs/VERSION_0.2.4.md) · [0.2.3 版本记录](docs/VERSION_0.2.3.md) · [0.2.2 版本记录](docs/VERSION_0.2.2.md) · [0.2.1 版本记录](docs/VERSION_0.2.1.md) · [0.2.0 版本记录](docs/VERSION_0.2.0.md) · [R3 视频容量与恢复](docs/VERSION_SNAPSHOT_20261109_CAPACITY_R3.md) · [一次视频流程](docs/VERSION_SNAPSHOT_20261107_VIDEO_RUN.md) · [一次换提示词](docs/VERSION_SNAPSHOT_20261107_PROMPT_REPLACEMENT.md) · [同 ID 换图](docs/VERSION_SNAPSHOT_20261107_IMAGE_REPLACEMENT.md)
 
-独立的 Node.js / TypeScript CLI，支持从完整剧本或成品视频提示词准备素材，通过 Metaso `MiniMax-H3` 或创艺坊 Seedance 2.5 提交、查询、恢复和下载视频。Metaso H3 请求自 2026-09-21 起默认启用 `context_ir_enabled:true`。[创艺坊准备与视频入口](docs/SEEDANCE_SKILL.md)
+独立的 Node.js / TypeScript CLI，支持从完整剧本或成品视频提示词准备素材，通过 Metaso `MiniMax-H3`、创艺坊或萤漫 Seedance 2.5 提交、查询、恢复和下载视频。Metaso H3 请求自 2026-09-21 起默认启用 `context_ir_enabled:true`。[创艺坊准备与视频入口](docs/SEEDANCE_SKILL.md) · [萤漫提交与取片](docs/YINGMAN.md)
 
 当前源码包含视频四并发持续补位、独立下载，以及 Windows 路径大小写和已完成项目归档的恢复修复。详见 [批次实施报告](docs/VIDEO_BATCH_CONCURRENCY_IMPLEMENTATION_REPORT.md) 与 [独立复核](docs/VIDEO_BATCH_CONCURRENCY_RECHECK.md)。
 
@@ -272,8 +272,8 @@ node scripts/video-capacity-benchmark.mjs <保留的基线源码及dist目录> 3
 以下是在安装根运行的 CLI 示例。省略 `--confirm` 只生成本地计划或核对已有结果。
 
 ```powershell
-node dist/cli/main.js video run --root D:\stories\demo --episodes ep-3,ep-4 --model seedance-2.5-face-full-5s-720p
-node dist/cli/main.js video run --root D:\stories\demo --selection D:\stories\selected.json --model seedance-2.5-face-full-5s-480p
+node dist/cli/main.js video run --root D:\stories\demo --episodes ep-3,ep-4 --model seedance-2.5-i30-a10-v10-noface-v2-720p
+node dist/cli/main.js video run --root D:\stories\demo --selection D:\stories\selected.json --model seedance-2.5-i30-a10-v10-noface-v2-480p
 node dist/cli/main.js video run --root D:\stories\demo --batch <已授权的批次ID> --confirm
 node dist/cli/main.js resume --root D:\stories\demo --operation <仅需收片的操作ID>
 ```
@@ -287,8 +287,14 @@ node dist/cli/main.js resume --root D:\stories\demo --operation <仅需收片的
 ]}}
 ```
 
-素材路径相对于故事根，使用正斜杠。普通参考图使用 `reference_image`，可接 JPG/PNG。项目登记图片按分镜绑定顺序在前，额外绑定图片在后。提示词使用 `{{ref:资产ID}}` 或显式 `@图1`。旧式独立图序行如“素材绑定：参考图1、参考图2”会转换，人物台词里的“参考图1”保留原文。首尾帧用 `first_frame` 和 `last_frame`，尾帧需要首帧。可选的 `url` 用于已核对的公网 HTTPS 素材，各绑定仍保留本机文件和哈希。全部素材具备 URL 时发送 JSON，包含本地文件的请求使用 multipart 直传。音频可用 WAV/MP3，参考视频可用 MP4。发布前使用 FFmpeg 解码视频，要求有声的段同时验证音轨。
+素材路径相对于故事根，使用正斜杠。普通参考图使用 `reference_image`，可接 JPG/PNG。项目登记图片按分镜绑定顺序在前，额外绑定图片在后。提示词使用 `{{ref:资产ID}}` 或显式 `@图1`。旧式独立图序行如“素材绑定：参考图1、参考图2”会转换，人物台词里的“参考图1”保留原文。首尾帧用 `first_frame` 和 `last_frame`，尾帧需要首帧。
+
+用 `$ycy480sd2.5` 或 `$ycy720sd2.5` 点名生成时，程序按文件 SHA-256 复用同一故事的图片直链。缺直链的参考图和首尾帧自动上传至 `file.sang.pub` 的美图通道。程序匿名下载并核对原图后，将有序链接和提示词作为 JSON 交给创艺坊。预览、查单、收片均不触发图床上传。参考音频（WAV/MP3）和参考视频（MP4）可在绑定的 `url` 中提供公网 HTTPS 直链。所有绑定保留本机文件及其哈希。发布前使用 FFmpeg 解码视频，要求有声的段同时验证音轨。
 
 视频凭据优先取 `METASOCLI_YICIYUANG_VIDEO_API_KEY`，否则复用本机创艺坊凭据。查询和下载使用原任务的 Key。默认 1 个生成名额，同一安装下两个型号共用额度；核实账户配额后可为新计划设置 `--concurrency 2`。正常每 10 秒查询。受理满 40 分钟仍在途时显示状态，继续按原 ID 查询。成片通过校验后存入故事的 `outputs/<集ID>/<段ID>-<操作ID>.mp4`。
 
 单段 `status --operation` 查看回执，`resume --operation` 或 `download --operation` 恢复原任务。未知创建可在找回原任务号后使用 `attach-task --operation <操作ID> --task <原任务号> --confirm-task-link`。用户明确授权该段一次新的付费尝试时，使用 `video run --batch <批次ID> --retry-of <操作ID> --accept-unknown-result --confirm`；原单明确失败时省略 `--accept-unknown-result`。重复同一重试命令沿用同一后继操作。所有故事命令必须带 `--root`。
+
+## 萤漫 Seedance 2.5
+
+在独立故事中用 `$yingman2.5sd` 选择一次萤漫，随后可说“生成第一集第一段视频”或“取回第十六集第一、三段”。生成按分镜顺序逐段提交，最后一个任务号落盘即返回。普通取回每段只查最新版一轮，未取旧版会附上补取口令。原来的 `$ym2.5sd720p9:16` 仍可直接选用。安装、续发、多版选择和正式 MP4 路径见[萤漫操作说明](docs/YINGMAN.md)。

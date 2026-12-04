@@ -1,0 +1,6 @@
+interface:
+  display_name: "ym2.5sd720p9:16"
+  short_description: "在已选萤漫的故事中提交点名集段，按原任务取回视频"
+  default_prompt: "$ym2.5sd720p9:16"
+policy:
+  allow_implicit_invocation: true

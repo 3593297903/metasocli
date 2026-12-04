@@ -1,0 +1,6 @@
+interface:
+  display_name: "yingman2.5sd"
+  short_description: "按原文准备萤漫竖屏分镜和素材清单，复用已有故事，不创建视频"
+  default_prompt: "$yingman2.5sd"
+policy:
+  allow_implicit_invocation: false

@@ -13,7 +13,7 @@ import { withSkillService } from './seedance-codex-skills.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const codex = process.env.METASOCLI_CODEX_BIN ?? 'codex';
-const ids = Object.keys(seedanceEntries);
+const ids = Object.keys(seedanceEntries).filter(id=>process.argv.includes('--yingman')||!seedanceEntries[id].provider);
 const scratch = await mkdtemp(join(tmpdir(), 'metasocli-ycy-skill-'));
 const story = join(scratch, 'story');
 const profile = join(scratch, 'codex-profile');
@@ -22,11 +22,24 @@ execFileSync(process.execPath, [join(root,'dist/cli/main.js'), 'init', '--root',
 const helper = join(root, 'scripts', 'seedance-skill.mjs');
 const report = {codex: execFileSync(codex, ['--version'], {encoding:'utf8', windowsHide:true}).trim(), discovery:[], prompts:[], guard:[]};
 let responses = [];
-let creates = 0;
+let creates = 0, sample;
+const videoCalls=[],originals=new Map();
 const server = createServer(async (req,res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
-  if (req.method === 'POST' && req.url === '/v1/videos') creates++;
+  if(req.url.startsWith('/v1/videos')){
+    videoCalls.push({method:req.method,path:req.url});
+    if(req.method==='POST')creates++;
+    if(sample){
+      assert.equal(req.headers.authorization,'Bearer fixture-skill-only');
+      const id=req.method==='POST'?'installed_story_'+creates:req.url.split('/')[3];
+      if(req.method==='POST')originals.set(id,Buffer.concat([sample,Buffer.from([0,0,0,9,102,114,101,101,creates])]));
+      assert.ok(originals.has(id));
+      if(req.url.endsWith('/content')){res.setHeader('content-type','video/mp4');res.end(originals.get(id));return;}
+      res.setHeader('content-type','application/json');
+      res.end(JSON.stringify({id,model:'seedance-2.5-special1',status:req.method==='POST'?'queued':'completed'}));return;
+    }
+  }
   if (req.method === 'POST' && req.url === '/v1/responses') {
     const body = JSON.parse(Buffer.concat(chunks));
     const inputText=[];
@@ -93,20 +106,21 @@ try {
       assert.equal(resolve(path).toLowerCase(),resolve(expected).toLowerCase());
       const ui=yaml(await readFile(join(dir,'agents','openai.yaml'),'utf8'));
       const display=seedanceEntries[id].trigger.slice(1);
-      assert.equal(ui.policy.allow_implicit_invocation,false);assert.equal(ui.interface.display_name,display);
+      assert.equal(ui.policy.allow_implicit_invocation,id==='ym2');assert.equal(ui.interface.display_name,display);
       const wrapper=await readFile(path,'utf8');
       const link=wrapper.match(/\]\(<(.+?)>\)/u);
       const canonical=resolve(dir,link[1]);
       assert.equal(canonical,join(root,'skills',id,'SKILL.md'));
       const body=await readFile(canonical,'utf8');
       assert.match(body,new RegExp('^name: '+id+'$','m'));
-      if(id==='yiciyuang2'){
+      if(id==='yiciyuang2'||id==='yingman2'){
         const flatten=text=>text.trim().replace(/\]\(<?[^)]+?>?\)/gu,'](link)');
         for(const registered of [path,join(root,'.agents','skills',id,'SKILL.md')]){
           const full=await readFile(registered,'utf8');
-          const start=full.indexOf('# 创艺坊 Seedance 2.5 剧本准备');
+          const heading=id==='yingman2'?'# 萤漫 Seedance 2.5 剧本准备':'# 创艺坊 Seedance 2.5 剧本准备';
+          const start=full.indexOf(heading);
           assert.ok(start>=0);
-          assert.equal(flatten(full.slice(start)),flatten(body.slice(body.indexOf('# 创艺坊 Seedance 2.5 剧本准备'))));
+          assert.equal(flatten(full.slice(start)),flatten(body.slice(body.indexOf(heading))));
           for(const match of full.matchAll(/\]\(<([^>]+)>\)/gu)) await access(resolve(dirname(registered),match[1]));
         }
       }
@@ -118,7 +132,10 @@ try {
       ['$ycy480sd2.50 生成第2集',0], ['生成第2集',-1],
       ['$yiciyuang2.5cli 按这份剧本准备第1到3集',2], ['$yiciyuang2.5cl 生成第2集',2],
       ['$yiciyuang2.5cli',2],
+      ['$yingman2.5sd 准备第16集',3], ['$ym2.5sd720p9:16 生成第16集第1段',4],
+      ['$ym2.5sd720p9:160 生成第16集第1段',4],
     ]) {
+      if(index>=ids.length)continue;
       responses=[];
       const call=await processOutput(codex,['exec','--ephemeral','--skip-git-repo-check','--color','never','--sandbox','read-only',message],cwd);
       assert.ok(responses.length,'Local Codex request not observed. '+call.err);
@@ -168,6 +185,11 @@ try {
     ['$ycy480sd2.5 不要生成第2集','generate','no_submission'],
     ['如果用 $ycy480sd2.5 生成第2集要多少钱？','generate','no_submission'],
     ['$ycy480sd2.5 只看状态','status','no_submission'], ['$ycy720sd2.5 生成第2集','generate','no_submission'],
+    ['$yingman2.5sd','select','prepare_story','yingman2'],
+    ['$ym2.5sd720p9:16','generate','model_selected','ym2'],
+    ['$ym2.5sd720p9:160 生成第2集','generate','no_submission','ym2',true],
+    ['$ym2.5sd720p9：16 生成第2集','generate','no_submission','ym2',true],
+    ['$ym2.5sd720p9:16 不生成第2集','generate','no_submission','ym2',true],
     ['$yiciyuang2.5cli','select','prepare_story','yiciyuang2'],
     ['$yiciyuang2.5cli 请按24秒和12张图准备第2集','prepare','prepare_story','yiciyuang2'],
     ['按原镜段准备第2集','prepare','prepare_story','yiciyuang2',true],
@@ -188,9 +210,55 @@ try {
   }
   const pending={...base,prior:{root:story,message:'$ycy480sd2.5'},message:'麻烦把第二集做成视频',intent:'generate'};
   assert.deepEqual((await skillDecision(pending)).args,
-    ['video','run','--root',story,'--model','seedance-2.5-face-full-5s-480p','--episodes','ep-2','--confirm']);
+    ['video','run','--root',story,'--model','seedance-2.5-i30-a10-v10-noface-v2-480p','--episodes','ep-2','--confirm']);
   assert.equal((await skillDecision({...pending,root})).status,'no_submission');
   assert.equal((await skillDecision({...pending,message:'请生成第二集，不要生成第三集'})).status,'run');
+  if(ids.includes('ym2')){
+    const registered=report.discovery.find(r=>r.cwd==='independent-story'&&r.id==='ym2');
+    const installedHelper=resolve(dirname(registered.canonical),'../../scripts/seedance-skill.mjs');
+    const cli=join(root,'dist/cli/main.js'),source=join(story,'actual-prompts.txt'),draft=join(story,'actual-draft.json');
+    const prompt='甲：“请打开参考图1。”';
+    await writeFile(source,prompt);
+    await writeFile(draft,JSON.stringify({episodeId:'ep-1',source,kind:'video-prompts',segments:[
+      {id:'s01',start:0,end:prompt.length,duration:5,seedance:{assets:[]}}]}));
+    const env={...testEnv,METASO_RUNTIME_DIR:join(scratch,'ym-runtime'),METASOCLI_YINGMAN_VIDEO_API_KEY:'fixture-skill-only'};
+    const checked=async(args)=>{
+      const p=await processOutput(process.execPath,args,story,env);assert.equal(p.code,0,p.out+p.err);return JSON.parse(p.out);
+    };
+    await checked([cli,'import','--root',story,'--draft',draft]);
+    const ff=process.env.METASOCLI_FFMPEG??'ffmpeg',file=join(scratch,'installed-sample.mp4');
+    execFileSync(ff,['-nostdin','-v','error','-f','lavfi','-i','color=s=720x1280:r=2:d=5','-c:v','libx264','-threads','2',file],{windowsHide:true});
+    sample=await readFile(file);
+    const send=async(entry,message,intent)=>{
+      const path=join(scratch,'current-turn.json');await writeFile(path,JSON.stringify({root:story,entry,message,intent}));
+      return checked([installedHelper,path]);
+    };
+    const selected=await send('yingman2','$yingman2.5sd 按这些原文准备故事','prepare');
+    assert.equal(selected.status,'prepare_story');
+    const submitted=await send('ym2','生成第一集第一段视频','generate');assert.equal(submitted.accepted,1);assert.equal(videoCalls.length,1);
+    const out=await send('ym2','取回第一集第一段','collect');
+    const digest=id=>createHash('sha256').update(originals.get(id)).digest('hex');
+    assert.equal(out.segments[0].output.sha256,digest(out.segments[0].taskId));
+    await send('ym2','取回第一集第一段','collect');
+    assert.deepEqual(videoCalls.map(r=>r.method),['POST','GET','GET']);
+    const tasks=[out.segments[0].taskId];
+    for(const name of ['B','C']){
+      const text=prompt+' '+name;await writeFile(source,text);
+      await writeFile(draft,JSON.stringify({episodeId:'ep-1',source,kind:'video-prompts',segments:[
+        {id:'s01',start:0,end:text.length,duration:5,seedance:{assets:[]}}]}));
+      await checked([cli,'import','--root',story,'--draft',draft,'--replace']);
+      tasks.push((await send('ym2','生成第一集第一段视频','generate')).segments[0].taskId);
+    }
+    const before=creates;
+    const latest=await send('ym2','取回第一集第一段视频','collect');
+    assert.equal(latest.segments[0].taskId,tasks[2]);assert.equal(latest.reminders[0].taskId,tasks[1]);
+    const named=await send('ym2','取回第一集第一段的第二版','collect');
+    assert.equal(named.segments[0].taskId,tasks[1]);assert.equal(creates,before);
+    for(const result of [latest,named])assert.equal(result.segments[0].output.sha256,digest(result.segments[0].taskId));
+    const count=videoCalls.length;await send('ym2','取回第一集第一段','collect');assert.equal(videoCalls.length,count);
+    report.independentConversation={story,selected,submitted:submitted.segments[0].operationId,tasks,
+      copies:[out,latest,named].map(r=>r.segments[0]),videoCalls,repeatRequests:0,collectionPosts:0};
+  }
   const fixtureHome=join(scratch,'isolated-owner');
   const fixtureEnv={...env,USERPROFILE:fixtureHome,HOME:fixtureHome};
   const homedirProbe=await processOutput(process.execPath,['-p','require("node:os").homedir()'],scratch,fixtureEnv);

@@ -4,6 +4,7 @@ import { fail } from '../core/errors.js';
 import { loadImageApiKey } from '../images/credentials.js';
 import { TaskId } from '../metaso/client.js';
 import { boundedBody, publicHttps, type Fetch } from '../metaso/transport.js';
+import { retryAfter } from '../metaso/client.js';
 import { sha256Hex } from '../storage/canonical.js';
 import { extension, field, resolution, type Model, type Request } from './request.js';
 import type { Entry } from './store.js';
@@ -13,8 +14,52 @@ const endpoint=origin+'/v1/videos';
 const reply=z.object({id:TaskId.optional(),task_id:TaskId.optional(),model:z.string().optional(),status:z.string().optional(),
   video_url:z.string().optional(),metadata:z.object({url:z.string().optional()}).nullish(),
   error:z.union([z.string(),z.object({code:z.union([z.string(),z.number()]).optional(),message:z.string().optional()})]).nullish()});
+// Only a positive refusal without an acceptance signal can settle a create attempt.
+function suggestsAcceptance(text:string){
+  if(/(?:可能|也许|或许|是否)(?:已|未)?(?:被)?(?:受理|建单|创建)|(?:不确定|无法确认|不能确认)|possibly|unclear whether/iu.test(text))return true;
+  const remainder=text.replace(/(?:未|没有)(?:被|曾)?(?:受理|创建|建单|进入队列|排队)|\bnot (?:accepted|created|queued)\b/giu,'');
+  return /已(?:经)?(?:进入(?:队列|排队)|入队|排队|受理|接收|接受|建单|创建)|进入队列|排入队列|排队中|处理中|创建成功|请勿重复提交|可能已|是否(?:已)?受理|(?:结果|状态)(?:未知|不明)|\b(?:accepted|created|queued|in_progress|processing|uncertain|unknown)\b|may (?:have|be)/iu.test(remainder);
+}
+export function clearLimitReason(detail:string){
+  return /未(?:予|被)?(?:受理|接受|创建|建单)|(?:素材|图片|音频|视频|请求)被拒|拒(?:绝|收)|not (?:accepted|created)|\brejected\b/iu.test(detail)&&!suggestsAcceptance(detail);
+}
+const dictionary=(v:unknown):Record<string,unknown>|undefined=>
+  v!==null&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:undefined;
+
+function accountPauseDetail(detail:string):boolean|undefined{
+  const scoped=/(?:账户|账号).{0,12}(?:冷却|暂停提交|限流)|account.{0,18}(?:cooldown|rate.limit|suspend)/iu;
+  const inactive=/(?:未|没有|不再|已解除)(?:被|受到|进入)?(?:冷却|暂停提交|限流)|(?:冷却|暂停提交|限流)(?:状态)?(?:已(?:经)?|现已)?(?:解除|结束|取消)|(?:not|no longer)\s+(?:in\s+)?(?:cooldown|rate.limit|suspend)|(?:cooldown|rate.limit|suspension)\s+(?:(?:has|is|been)\s+)*(?:lifted|ended|expired|removed)/iu;
+  let paused:boolean|undefined;
+  for(const clause of detail.split(/[。；！？;!?]|\bbut\b|但是/iu)){
+    if(scoped.test(clause))paused=!inactive.test(clause);
+  }
+  return paused;
+}
+
+// Keep the original Chuangyifang Retry-After cap for account-scoped 429s.
+function legacyAccountScope(value:unknown):boolean{
+  return !!value&&typeof value==='object'&&Object.entries(value).some(([key,child])=>
+    (['scope','limit_scope','rate_limit_scope'].includes(key)&&child==='account')||legacyAccountScope(child));
+}
+
+function createEvidence(body:unknown,detail:string,status:number){
+  const envelope=dictionary(body),error=dictionary(envelope?.error);
+  // Inspect the current request and its error, never IDs/statuses inside diagnostic history.
+  const current=[envelope,dictionary(envelope?.data),dictionary(envelope?.task)].filter(v=>v!==undefined);
+  const acceptedStatus=/^(?:queued|accepted|created|running|completed|processing|in_progress)$/iu;
+  const ambiguous=suggestsAcceptance(detail)||current.some(v=>v.id!=null||v.task_id!=null||v.video_id!=null)||
+    [...current,error].some(v=>v&&(v.success===true||v.accepted===true||v.created===true||acceptedStatus.test(String(v.status))||
+      suggestsAcceptance(String(v.message??''))))||error?.task_id!=null||error?.video_id!=null;
+  const concurrentLimit=/(?:并发.{0,12}(?:超限|超过.{0,5}上限|达到.{0,5}上限|已达.{0,5}上限|已满)|concurren(?:cy|t)[_ -](?:(?:tasks?|requests?)[_ -])?limit[_ -](?:exceeded|reached)|too many concurrent (?:requests|tasks))/iu;
+  const refusal=clearLimitReason(detail)||current.some(v=>v.accepted===false||v.status==='rejected')||
+    error?.accepted===false||error?.status==='rejected'||status===429&&!!error&&concurrentLimit.test(detail)||
+    /(?:素材|图片|音频|视频).{0,10}(?:不合规|不支持|无效)|认证失败|积分不足|余额不足|invalid[_ ](?:api[_ ]key|request|file|(?:reference[_ ])?(?:image|audio|video))|insufficient[_ ](?:credits|balance)|unauthorized|unsupported[_ ](?:media|file)/iu.test(detail);
+  const scoped=[envelope,error].some(v=>v&&[v.scope,v.limit_scope,v.rate_limit_scope].includes('account'));
+  return {rejected:!!envelope&&!ambiguous&&refusal,accountPause:accountPauseDetail(detail)??(status===429&&scoped?true:undefined)};
+}
 export class ApiError extends Error {
-  constructor(readonly status:number,readonly retryMs:number,readonly detail='',readonly location?:ErrorLocation,readonly invalidLocation=false){
+  constructor(readonly status:number,readonly retryMs:number,readonly detail='',readonly location?:ErrorLocation,readonly invalidLocation=false,
+    readonly createRejected=false,readonly accountCooldown=false,readonly accountPauseWithoutTime=false){
     super('Seedance HTTP '+status+(detail?' — '+detail.slice(0,350):''));
   }
   withLocation(label:string){
@@ -30,7 +75,7 @@ const uploadName=(i:number,mime:keyof typeof extension)=>'ref-'+(i+1)+'.'+extens
 const roleNames={reference_audio:'参考音频',reference_video:'参考视频',reference_image:'参考图',first_frame:'首帧图片',last_frame:'尾帧图片'} as const;
 type Role=keyof typeof roleNames;
 const roles=Object.keys(roleNames) as Role[];
-function rejectedAsset(error:ApiError,entry:Entry,multipart:boolean) {
+export function rejectedAsset(error:ApiError,entry:Entry,multipart:boolean,fieldNames=field) {
   if(error.status!==422 || !entry.request)return error.message;
   const assets=entry.request.assets, hits=new Set<number>(), categories=new Set<Role>();
   let ambiguous=error.invalidLocation;
@@ -47,7 +92,7 @@ function rejectedAsset(error:ApiError,entry:Entry,multipart:boolean) {
   for(const m of error.detail.matchAll(/(?<![\w.-])ref-\d+\.[a-z0-9]+(?![\w.-])/giu))filePosition(m[0]);
   if(error.location?.filename!==undefined)filePosition(error.location.filename);
   for(const role of roles){
-    const name=roleNames[role],rawField=field[role];
+    const name=roleNames[role],rawField=fieldNames[role];
     if(error.detail.includes(name)||error.detail.includes(rawField)||
       (role.startsWith('reference_') && error.detail.toLowerCase().includes(role.replace('_',' '))))categories.add(role);
     for(const m of error.detail.matchAll(new RegExp('第\\s*(\\d+)\\s*(?:条|张|段|份|个)\\s*'+name,'gu')))locate(role,Number(m[1]));
@@ -56,13 +101,13 @@ function rejectedAsset(error:ApiError,entry:Entry,multipart:boolean) {
   for(const pointer of [loc?.param,loc?.pointer]){
     if(!pointer)continue;
     const parts=/^\/(referenceAudios|referenceImages|referenceVideos)\/(0|[1-9]\d*)$/u.exec(pointer);
-    const role=roles.find(r=>field[r]===(parts?.[1]??pointer));
+    const role=roles.find(r=>fieldNames[r]===(parts?.[1]??pointer));
     if(role)categories.add(role);
     if(parts && role && !multipart)locate(role,Number(parts[2])+1); // JSON Pointer indices start at zero.
     else ambiguous=true;
   }
   if(loc?.field!==undefined){
-    const role=roles.find(r=>field[r]===loc.field);
+    const role=roles.find(r=>fieldNames[r]===loc.field);
     if(role){categories.add(role);if(loc.index!==undefined && loc.index_base!==undefined)locate(role,loc.index-loc.index_base+1);else ambiguous=true;}
     else ambiguous=true;
   }
@@ -76,7 +121,7 @@ function rejectedAsset(error:ApiError,entry:Entry,multipart:boolean) {
   const label=entry.bindings?.[i]?.assetId??(/^[\p{L}\p{N} _().-]{1,100}$/u.test(basename)&&!/^sk-/iu.test(basename)?basename:undefined);
   return error.withLocation(segment+' · 第 '+n+' '+unit+group+(label?' · '+label:''));
 }
-function diagnostic(data:unknown,key:string) {
+export function diagnostic(data:unknown,key:string) {
   const result=z.union([z.string(),z.object({code:z.union([z.string(),z.number()]).optional(),message:z.string().optional()})]).safeParse(data);
   if(!result.success)return '';
   const value=result.data;
@@ -104,19 +149,20 @@ export function encodeRequest(r:Request,files:Blob[]) {
 }
 export class SeedClient {
   readonly credentialRef:string;
-  constructor(private readonly key:string){this.credentialRef=sha256Hex('yiciyuang-video:'+key);}
+  constructor(protected readonly key:string){this.credentialRef=sha256Hex('yiciyuang-video:'+key);}
   rejection(error:ApiError,item:Entry,multipart:boolean){return rejectedAsset(error,item,multipart).replaceAll(this.key,'[redacted]');}
   static async configured(){
     const key=process.env.METASOCLI_YICIYUANG_VIDEO_API_KEY || await loadImageApiKey();
     if(!/^[\x21-\x7e]+$/u.test(key))fail('CREDENTIAL_INVALID','Invalid Seedance video credential.');
     return new SeedClient(key);
   }
-  private async call(url:string,init:RequestInit){
+  protected async json(url:string,init:RequestInit,yingmanCreate=false):Promise<unknown>{
     const response=await fetch(url,{...init,headers:{...init.headers,Authorization:'Bearer '+this.key},redirect:'error',
       signal:AbortSignal.timeout(init.method==='POST'?300000:30000)});
     if(!response.ok){
-      const retry=response.headers.get('retry-after');
-      const ms=retry && /^\d+$/u.test(retry)?Number(retry)*1000:Math.max(0,Date.parse(retry??'')-Date.now())||0;
+      const retryHeader=response.headers.get('retry-after');
+      const ms=retryAfter(retryHeader);
+      let evidence:ReturnType<typeof createEvidence>|undefined,legacyScope=false;
       let detail='',location:ErrorLocation|undefined,invalidLocation=false;
       try {
         const raw=(await boundedBody(response,16*1024)).toString('utf8').trim();
@@ -124,18 +170,30 @@ export class SeedClient {
         try{body=JSON.parse(raw);}catch{if(response.headers.get('content-type')?.startsWith('text/plain'))body=raw;}
         const error=body?.error??body;
         detail=diagnostic(error,this.key);
+        if(yingmanCreate)evidence=createEvidence(body,detail,response.status);
+        else if(init.method==='POST'&&response.status===429)legacyScope=legacyAccountScope(body)||
+          /(?:全账号|整个账号|账户|账号).{0,12}(?:冷却|暂停提交|限流)|account.{0,12}(?:cooldown|rate.limit)/iu.test(detail);
         if(error && typeof error==='object'){
           const position=Location.safeParse(error);
           if(position.success)location=position.data;else invalidLocation=true;
         }
       }catch{await response.body?.cancel().catch(()=>{});}
-      throw new ApiError(response.status,Math.min(ms,3600000),detail,location,invalidLocation);
+      const accountCooldown=evidence?.accountPause??(response.status===429&&(legacyScope||response.headers.get('x-ratelimit-scope')==='account'));
+      const delayKnown=Number.isFinite(ms)&&!!retryHeader&&/^(?:\d+(?:\.\d+)?|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[\w ,:-]+(?:GMT|\d{4}))$/iu.test(retryHeader);
+      const unknownDelay=yingmanCreate&&accountCooldown&&!delayKnown;
+      const safeDelay=unknownDelay?0:Math.min(ms??0,accountCooldown?Date.UTC(9999,11,31)-Date.now():3600000);
+      throw new ApiError(response.status,safeDelay,detail,location,invalidLocation,
+        response.status<500&&!!evidence?.rejected,accountCooldown,unknownDelay);
     }
-    const data=reply.safeParse(JSON.parse((await boundedBody(response,1024*1024)).toString('utf8')));
+    return JSON.parse((await boundedBody(response,1024*1024)).toString('utf8'));
+  }
+  private async call(url:string,init:RequestInit){
+    const data=reply.safeParse(await this.json(url,init));
     if(!data.success)fail('SEED_CONTRACT','Invalid video response.');
     return data.data;
   }
   async create(model:Model, payload:ReturnType<typeof encodeRequest>){
+    if(model==='seedance-2.5-special1')fail('SEED_CONTRACT','Wrong video provider.');
     const data=await this.call(endpoint,{method:'POST',body:payload.body,headers:{'Content-Type':payload.type}});
     const id=data.id??data.task_id;
     if(!id||(data.id&&data.task_id&&data.id!==data.task_id)||(data.model&&data.model!==model))

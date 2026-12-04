@@ -12,8 +12,11 @@ import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { runCli } from '../dist/cli/main.js';
 import { initializeStory, importStory } from '../dist/core/project.js';
-import { digest, model } from './seedance-smoke-http.mjs';
+import { seedOperation } from '../dist/seedance/store.js';
+import { digest, model, referenceFixture, referenceOrigin } from './seedance-smoke-http.mjs';
+import { png } from './image-workflow-fixture.mjs';
 import { evidence } from './video-batch-process-fixture.mjs';
+import { legacyOrder } from './seedance-upgrade-fixture.mjs';
 import { upgradeScenarios, rejectionScenarios } from './seedance-upgrade-smoke.mjs';
 
 const { values } = parseArgs({options:{ffmpeg:{type:'string'},'evidence-dir':{type:'string'},legacy:{type:'string'}}});
@@ -64,6 +67,7 @@ const calls=[];
 const candidateSecret='secret-signed-query-not-for-logs';
 function json(res,status,value){res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(value));}
 async function receive(req,res) {
+  if (req.url.startsWith('/image-host/') || req.url.startsWith('/references/')) return context.references.handle(req,res);
   if(req.url.startsWith('/api/'))req.url=req.url.slice(4); // Same loopback service for spawned CLI processes.
   assert.equal(req.headers.authorization,'Bearer '+key);
   if(req.method==='POST'){
@@ -102,6 +106,10 @@ const origin='http://127.0.0.1:'+http.address().port;
 const actualFetch=globalThis.fetch;
 globalThis.fetch=(input,init)=>{
   const url=new URL(input instanceof Request?input.url:input);
+  if(url.origin==='https://file.sang.pub' || url.origin===referenceOrigin){
+    const prefix=url.origin===referenceOrigin?'/references':'/image-host';
+    return actualFetch(new URL(prefix+url.pathname,origin),{...init,redirect:'manual'});
+  }
   assert.equal(url.origin,'https://api.yiciyuang.com','Unexpected external URL');
   return actualFetch(new URL(url.pathname,origin),{...init,redirect:'manual'});
 };
@@ -138,7 +146,7 @@ function delivered(result){assert.equal(result.state,'complete',JSON.stringify(r
 const count=()=>context.orders.length;
 async function slots(){return JSON.parse(await fs.readFile(join(context.runtime,'seedance','slots.json'),'utf8')).length;}
 async function probe(name,body){
-  context={name,runtime:join(work,'runtime-'+name),requests:[],orders:[],results:[],errors:[]};
+  context={name,runtime:join(work,'runtime-'+name),requests:[],orders:[],results:[],errors:[],references:referenceFixture()};
   try{await body();assert.deepEqual(context.errors,[]);context.passed=true;}
   catch(error){context.passed=false;context.error=String(error.stack);}
   calls.push({name,passed:context.passed,error:context.error,posts:count(),requests:context.requests,results:context.results,extra:context.extra});
@@ -149,13 +157,48 @@ try {
   const harness={fixture,select,probe,seed,run,command,operation,count,single,delivered,work,media,imageBytes,origin,context:()=>context};
   await upgradeScenarios(harness);
   await rejectionScenarios(harness);
+  for (const [resolution, duration] of [['480p', 5], ['720p', 30]]) {
+    await probe('resume-full-5s-after-model-switch-' + resolution, async () => {
+      const root = await fixture('ModelSwitch' + resolution, [{id:'s1', duration, seedance:{assets:[]}}]);
+      const oldModel = 'seedance-2.5-face-full-5s-' + resolution;
+      const {plan, job} = await legacyOrder(root, oldModel, false);
+      const preview = await run(root, ['--model', model(resolution), '--episodes', 'ep-1']);
+      assert.notEqual(preview.batchId, plan.batchId);
+      assert.equal(single(preview).model, model(resolution));
+      if (resolution === '720p') context.output = await fs.readFile(mixed720);
+      const result = delivered(await operation(root, job.operationId));
+      assert.equal(result.model, oldModel);
+      assert.equal(result.taskId, job.taskId);
+      assert.equal(result.operationId, job.operationId);
+      assert.equal(count(), 1, 'Preview and resume must add zero orders');
+    });
+  }
   await probe('dialogue-quoted-and-unquoted',async()=>{
     const prompt='镜头以 @图1 中的人物为参考。\n甲：“请打开参考图1。”\n乙：请打开参考图1。\n';
     const assets=[{role:'reference_image',path:'assets/ref1.png',mime:'image/png',sha256:digest(imageBytes)}];
     const root=await fixture('Dialogue',[{id:'s1',prompt,seedance:{assets}}]);
     delivered(await run(root,seed('--episodes','ep-1','--confirm')));
     assert.equal(count(),1);const received=context.orders[0];
-    assert.equal(received.promptSha256,digest(prompt));assert.deepEqual(received.parts.map(f=>f.sha256),[digest(imageBytes)]);
+    assert.equal(received.promptSha256,digest(prompt));
+    assert.deepEqual(received.params.referenceImages.map(url=>digest(context.references.files.get(url).bytes)),[digest(imageBytes)]);
+  });
+  await probe('image-host-blocked-before-order-then-resume',async()=>{
+    const second=png(53);
+    const assets=[imageBytes,second].map((bytes,i)=>({role:'reference_image',path:`assets/ref${i+1}.png`,mime:'image/png',sha256:digest(bytes)}));
+    const root=await fixture('HostRecovery',[{id:'s1',prompt:'@图1 与 @图2。',seedance:{assets}}]);
+    await fs.writeFile(join(root,assets[1].path),second);
+    const fetchFixture=globalThis.fetch;
+    globalThis.fetch=(url,init)=>new Headers(init?.headers).get('x-file-name')===assets[1].sha256+'.png' ?
+      Promise.resolve(new Response(null,{status:403})) : fetchFixture(url,init);
+    let blocked;
+    try{blocked=await run(root,seed('--episodes','ep-1','--confirm'));}finally{globalThis.fetch=fetchFixture;}
+    const row=single(blocked);assert.equal(row.issue.code,'SEED_IMAGE_UPLOAD');assert.match(row.issue.message,/@图2.*403/u);
+    assert.equal(count(),0);assert.equal(await slots(),0);assert.equal(context.references.uploads.length,1);
+    assert.equal((await seedOperation(root,row.operationId)).status,'prepared');
+    const accepted=delivered(await run(root,['--batch',blocked.batchId,'--confirm']));
+    assert.equal(accepted.operationId,row.operationId);assert.equal(count(),1);assert.equal(context.references.uploads.length,2);
+    assert.deepEqual(context.orders[0].params.referenceImages.map(url=>digest(context.references.files.get(url).bytes)),assets.map(a=>a.sha256));
+    delivered(await operation(root,accepted.operationId));assert.equal(count(),1);assert.equal(context.references.uploads.length,2);
   });
   await probe('cross-batch-retry-and-history',async()=>{
     const root=await fixture('Authorization',two),aSelection=await select(root,'s1');

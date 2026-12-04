@@ -65,7 +65,9 @@ const sources={image:[],audio:[],video:[]};
 async function addFile(kind,n,mime,extension,producer) {
   const name=kind+'-'+n+'.'+extension, file=join(samples,name), path='local-media/'+name;
   await producer(file); await fs.copyFile(file,join(root,path));
-  sources[kind].push({role:'reference_'+kind,mime,path,sha256:digest(await fs.readFile(file))});
+  const bytes = await fs.readFile(file);
+  sources[kind].push({role:'reference_'+kind,mime,path,sha256:digest(bytes),
+    ...(kind === 'image' ? {} : {url:http.references.add(bytes,mime)})});
 }
 async function fixtures() {
   await fs.mkdir(join(root,'local-media'));
@@ -160,17 +162,17 @@ async function validateClip(entry,s,rootDir) {
   const expected=expectedAssets(s), ledger=[];
   const fields={reference_image:'referenceImages',reference_audio:'referenceAudios',reference_video:'referenceVideos'};
   for(const [role,field] of Object.entries(fields)){
-    const match=task.parts.filter(f=>f.field===field), wanted=expected.filter(f=>f.role===role);
+    const match=task.references.filter(f=>f.field===field), wanted=expected.filter(f=>f.role===role);
     assert.equal(match.length,wanted.length);
     wanted.forEach((f,i)=>{
       assert.equal(match[i].sha256,f.sha256);assert.equal(match[i].mime,f.mime);
-      ledger.push({field,ordinal:i+1,assetId:f.assetId,source:f.path,expectedSha256:f.sha256,receivedSha256:match[i].sha256,filename:match[i].name});
+      ledger.push({field,ordinal:i+1,assetId:f.assetId,source:f.path,expectedSha256:f.sha256,receivedSha256:match[i].sha256,url:match[i].url});
     });
   }
   assert.equal(new Set(ledger.map(v=>v.receivedSha256)).size,expected.length);
-  const receivedForm=task.formEntries.map((v,i)=>({wireOrdinal:i+1,...v}));
-  assert.deepEqual(receivedForm.filter(v=>v.mime).map(v=>[v.field,v.sha256]),ledger.map(v=>[v.field,v.expectedSha256]));
-  assert.equal(receivedForm.find(v=>v.field==='prompt').sha256,digest(s.expected));
+  const receivedJson=task.receivedJson;
+  assert.deepEqual(receivedJson.referenceImages,ledger.filter(v=>v.field==='referenceImages').map(v=>v.url));
+  assert.equal(digest(receivedJson.prompt),digest(s.expected));
   const operation=await seedOperation(rootDir,entry.operationId);
   const plan=await readPlan(rootDir,operation.planId);
   const frozenBindings=plan.items.find(item=>item.requestHash===operation.requestHash).bindings;
@@ -178,7 +180,7 @@ async function validateClip(entry,s,rootDir) {
     ledger.map(f=>[f.field,f.ordinal,f.assetId,f.receivedSha256]));
   const wire={model:entry.model,segment:s.id,taskId:entry.taskId,sourcePrompt:s.prompt,sourcePromptSha256:digest(s.prompt),
     expectedPrompt:s.expected,receivedPrompt:task.receivedPrompt,receivedPromptSha256:task.promptSha256,
-    receivedForm,ledger,frozenBindings,postsForTask:http.requests.filter(r=>r.method==='POST'&&r.taskId===entry.taskId).length,
+    receivedJson,ledger,frozenBindings,postsForTask:http.requests.filter(r=>r.method==='POST'&&r.taskId===entry.taskId).length,
     gets:http.requests.filter(r=>r.method==='GET'&&r.taskId===entry.taskId),output:{...output,path}};
   assert.equal(wire.postsForTask,1);assert(wire.gets.some(r=>r.route.endsWith('/content')));
   assert(wire.gets.some(r=>r.route.endsWith('/'+entry.taskId)));

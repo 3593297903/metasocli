@@ -17,8 +17,8 @@ function validKey(value: string): string {
   return value;
 }
 
-async function transform(value: string, direction: 'protect' | 'unprotect'): Promise<string> {
-  if (process.platform !== 'win32') fail('CREDENTIAL_PLATFORM', 'Use METASOCLI_IMAGE_API_KEY on this platform; the local credential uses Windows user encryption.');
+export async function transform(value: string, direction: 'protect' | 'unprotect', variable='METASOCLI_IMAGE_API_KEY'): Promise<string> {
+  if (process.platform !== 'win32') fail('CREDENTIAL_PLATFORM', 'Use '+variable+' on this platform; the local credential uses Windows user encryption.');
   const operation = direction === 'protect'
     ? "$bytes = [System.Text.Encoding]::UTF8.GetBytes($value); $cipher = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($cipher))"
     : "$bytes = [Convert]::FromBase64String($value); $plain = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($plain))";
@@ -44,7 +44,7 @@ async function transform(value: string, direction: 'protect' | 'unprotect'): Pro
       else resolve(Buffer.concat(chunks).toString('utf8').trim());
     });
     child.stdin.end(value, 'utf8');
-  }).catch(() => fail('CREDENTIAL_UNAVAILABLE', 'Cannot access the encrypted credential as this Windows user. Configure METASOCLI_IMAGE_API_KEY or reconnect locally.'));
+  }).catch(() => fail('CREDENTIAL_UNAVAILABLE', 'Cannot access the encrypted credential as this Windows user. Configure '+variable+' or reconnect locally.'));
 }
 
 export async function imageCredentialStatus(options: Options = {}) {

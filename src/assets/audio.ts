@@ -6,9 +6,13 @@ export interface AudioInfo { mime: 'audio/mpeg' | 'audio/wav'; duration: number;
 /** Structural metadata validation, not speech recognition or a promise of full audio decoding. */
 export function inspectAudio(bytes: Buffer): AudioInfo {
   if (!bytes.length || bytes.length > MAX_AUDIO_BYTES) fail('AUDIO_LIMIT', 'Reference audio must be at most 15 MiB.');
-  const info = bytes.toString('ascii', 0, 4) === 'RIFF' ? wave(bytes) : mp3(bytes);
+  const info = inspectAudioContainer(bytes);
   if (info.duration < 2 || info.duration > 15) fail('AUDIO_DURATION', 'Reference audio must be 2–15 seconds; it is not trimmed automatically.');
   return info;
+}
+
+export function inspectAudioContainer(bytes:Buffer):AudioInfo {
+  return bytes.toString('ascii', 0, 4) === 'RIFF' ? wave(bytes) : mp3(bytes);
 }
 
 function wave(b: Buffer): AudioInfo {

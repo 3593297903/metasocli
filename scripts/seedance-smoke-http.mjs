@@ -5,16 +5,47 @@ import { once } from 'node:events';
 
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export const credential = 'local-test-only-seedance-abc123456';
-export const model = res => 'seedance-2.5-face-full-5s-' + res;
+export const model = res => 'seedance-2.5-i30-a10-v10-noface-v2-' + res;
 const keys = {
   reference_image: 'referenceImages', reference_audio: 'referenceAudios', reference_video: 'referenceVideos',
   first_frame: 'first_frame_image', last_frame: 'last_frame_image',
 };
 
+export const referenceOrigin = 'https://seedance-refs.example';
+export function referenceFixture() {
+  const files = new Map(), uploads = [];
+  function add(bytes, mime) {
+    const url = referenceOrigin + '/' + digest(bytes);
+    files.set(url, {bytes, mime});
+    return url;
+  }
+  async function handle(req, res) {
+    assert.equal(req.headers.authorization, undefined);
+    assert.equal(req.headers.cookie, undefined);
+    if (req.url === '/image-host/api/upload') {
+      assert.equal(req.method, 'POST');
+      assert.equal(req.headers['x-upload-type'], 'meitu');
+      const mime = req.headers['content-type'];
+      assert.ok(['image/png', 'image/jpeg'].includes(mime));
+      const chunks = []; for await (const chunk of req) chunks.push(chunk);
+      const bytes = Buffer.concat(chunks);
+      assert.equal(req.headers['x-file-size'], String(bytes.length));
+      assert.equal(req.headers['x-file-name'], digest(bytes) + (mime === 'image/png' ? '.png' : '.jpg'));
+      const url = add(bytes, mime); uploads.push(url);
+      res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({code:200,data:url}));
+    } else {
+      assert.equal(req.method, 'GET');
+      const stored = files.get(referenceOrigin + req.url.slice('/references'.length));
+      res.writeHead(stored ? 200 : 404, {'content-type':stored?.mime ?? 'text/plain'}); res.end(stored?.bytes);
+    }
+  }
+  return { files, uploads, add, handle };
+}
+
 export async function startProvider(outputVideos) {
   const cases = new Map();
   function newCase(name, options = {}) {
-    const item = { name, requests: [], tasks: new Map(), expected: new Map(), errors: [], options };
+    const item = { name, requests: [], tasks: new Map(), expected: new Map(), errors: [], options, references:referenceFixture() };
     cases.set(name, item);
     return item;
   }
@@ -22,27 +53,11 @@ export async function startProvider(outputVideos) {
     res.writeHead(status, { 'content-type': Buffer.isBuffer(body) ? 'video/mp4' : 'application/json', ...headers });
     res.end(Buffer.isBuffer(body) ? body : JSON.stringify(body));
   }
-  async function receive(req, captureWire) {
+  async function receive(req) {
+    assert.match(req.headers['content-type'] ?? '', /application\/json/);
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    const body = Buffer.concat(chunks);
-    if (req.headers['content-type']?.includes('multipart/form-data')) {
-      const form = await new Response(body, { headers: { 'content-type': req.headers['content-type'] } }).formData();
-      const parts = [], formEntries = [];
-      for (const [field, value] of form) {
-        if (typeof value === 'string') {
-          if (captureWire) formEntries.push({field,value,bytes:Buffer.byteLength(value),sha256:digest(value)});
-          continue;
-        }
-        const bytes = Buffer.from(await value.arrayBuffer());
-        const part = { field, sha256: digest(bytes), mime: value.type, name: value.name };
-        parts.push(part);
-        if (captureWire) formEntries.push({...part,bytes:bytes.length});
-      }
-      return { params: Object.fromEntries([...form].filter(([,v]) => typeof v === 'string')), parts, formEntries };
-    }
-    assert.match(req.headers['content-type'] ?? '', /application\/json/);
-    return { params: JSON.parse(body.toString('utf8')), parts: [] };
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
   }
   async function handle(req, res, item, log) {
     const { options } = item;
@@ -56,29 +71,25 @@ export async function startProvider(outputVideos) {
     assert.equal(req.headers.authorization, 'Bearer ' + credential);
     if (req.method === 'POST') {
       assert.equal(req.url, '/api/v1/videos');
-      const { params, parts, formEntries } = await receive(req, options.captureWire);
+      const params = await receive(req);
       const expected = item.expected.get(params.prompt);
       assert.ok(expected, 'Unexpected prompt bytes on the wire: ' + JSON.stringify(params.prompt));
       assert.equal(params.model, model(params.resolution));
       assert.equal(params.ratio, '9:16');
       assert.equal(Number(params.duration), Math.ceil(expected.duration));
       assert.equal(params.context_ir_enabled, undefined);
-      if (expected.assets.length && expected.assets.every(a => a.url)) {
-        assert.equal(parts.length, 0);
-        for (const [role,field] of Object.entries(keys)) {
-          const matching = expected.assets.filter(a=>a.role===role);
-          if (matching.length) assert.deepEqual(params[field], field.endsWith('_image') ? matching[0].url : matching.map(a=>a.url));
-        }
-      } else {
-        assert.equal(parts.length, expected.assets.length);
-        for (const [role, field] of Object.entries(keys)) {
-          const received = parts.filter(p => p.field === field);
-          const wanted = expected.assets.filter(a => a.role === role);
-          assert.deepEqual(received.map(p=>[p.sha256,p.mime]), wanted.map(a=>[a.sha256,a.mime]), field);
-          for (const part of received) {
-            if (part.mime==='image/png') assert.match(part.name,/\.png$/i);
-            if (part.mime==='image/jpeg') assert.match(part.name,/\.jpe?g$/i);
-          }
+      const references = [];
+      for (const [role, field] of Object.entries(keys)) {
+        const wanted = expected.assets.filter(a => a.role === role);
+        const urls = [params[field] ?? []].flat();
+        assert.equal(urls.length, wanted.length, field);
+        if (wanted.length && field.endsWith('_image')) assert.equal(typeof params[field], 'string');
+        for (const [i, url] of urls.entries()) {
+          if (wanted[i].url) assert.equal(url, wanted[i].url);
+          const source = item.references.files.get(url); assert.ok(source, 'Provider could not read ' + field);
+          const sha256 = digest(source.bytes);
+          assert.equal(sha256, wanted[i].sha256); assert.equal(source.mime, wanted[i].mime);
+          references.push({field, url, sha256, mime:source.mime});
         }
       }
       const id = 'task_' + randomUUID();
@@ -90,8 +101,8 @@ export async function startProvider(outputVideos) {
       box.writeUInt32BE(tag.length+8);box.write('free',4);
       const output=Buffer.concat([template,box,tag]);
       const task = { id, queries:0, downloads:0, receivedAt:log.now, output,
-        ...(options.captureWire ? {receivedPrompt: params.prompt, formEntries} : {}),
-        segmentId:expected.id, model:params.model, promptSha256:digest(params.prompt), parts };
+        ...(options.captureWire ? {receivedPrompt: params.prompt, receivedJson:params, references} : {}),
+        segmentId:expected.id, model:params.model, promptSha256:digest(params.prompt) };
       item.tasks.set(id, task);
       log.taskId = id;
       if (options.dropCreate) return req.socket.destroy();
@@ -131,6 +142,9 @@ export async function startProvider(outputVideos) {
   const server=createServer((req,res)=>{
     const item=cases.get(req.headers['x-fixture-scenario']);
     if(!item) { res.writeHead(400); res.end(); return; }
+    if (req.url.startsWith('/image-host/') || req.url.startsWith('/references/')) {
+      item.references.handle(req,res).catch(e=>{item.errors.push(String(e.stack));res.destroy();}); return;
+    }
     const log={method:req.method,route:req.url,now:Number(req.headers['x-fixture-now'])};
     item.requests.push(log);
     res.on('finish',()=>{ log.httpStatus=res.statusCode; });

@@ -1,4 +1,5 @@
-import { open, mkdir, rename, unlink, lstat } from 'node:fs/promises';
+import type { State } from '../seedance/store.js';
+import { copyFile, constants, open, mkdir, rename, unlink, lstat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -31,7 +32,7 @@ function boxes(buffer: Buffer): Box[] {
   return result;
 }
 function child(buffer: Buffer, name: string): Buffer | undefined { const box = boxes(buffer).find(b => b.kind === name); return box ? buffer.subarray(box.body, box.end) : undefined; }
-function movieMetadata(moov: Buffer) {
+function movieMetadata(moov: Buffer, audio?: (present:boolean)=>void) {
   const mvhd = child(moov, 'mvhd');
   if (!mvhd || mvhd.length < 20 || ![0, 1].includes(mvhd[0]!)) fail('VIDEO_INVALID', 'MP4 movie timing metadata is missing.');
   const v1 = mvhd[0] === 1;
@@ -39,7 +40,12 @@ function movieMetadata(moov: Buffer) {
   const timescale = mvhd.readUInt32BE(v1 ? 20 : 12);
   const duration = (v1 ? Number(mvhd.readBigUInt64BE(24)) : mvhd.readUInt32BE(16)) / timescale;
   if (!Number.isFinite(duration) || duration <= 0) fail('VIDEO_INVALID', 'MP4 duration is invalid.');
-  for (const box of boxes(moov).filter(b => b.kind === 'trak')) {
+  const tracks=boxes(moov).filter(b=>b.kind==='trak');
+  audio?.(tracks.some(box=>{
+    const mdia=child(moov.subarray(box.body,box.end),'mdia');
+    return mdia && child(mdia,'hdlr')?.toString('ascii',8,12)==='soun';
+  }));
+  for (const box of tracks) {
     const track = moov.subarray(box.body, box.end), mdia = child(track, 'mdia'), tkhd = child(track, 'tkhd');
     const hdlr = mdia ? child(mdia, 'hdlr') : undefined;
     if (!hdlr || hdlr.length < 12 || hdlr.toString('ascii', 8, 12) !== 'vide' || !tkhd || tkhd.length < 84) continue;
@@ -50,7 +56,7 @@ function movieMetadata(moov: Buffer) {
   return fail('VIDEO_INVALID', 'MP4 has no video track metadata.');
 }
 /** Stream hash and inspect bounded MP4 metadata; does not claim full codec decoding. */
-export async function inspectVideo(file: string): Promise<Omit<SavedOutput, 'path'>> {
+export async function inspectVideo(file: string, audio?: (present:boolean)=>void): Promise<Omit<SavedOutput, 'path'>> {
   const handle = await open(file, 'r');
   try {
     const before = await handle.stat({ bigint: true });
@@ -77,15 +83,26 @@ export async function inspectVideo(file: string): Promise<Omit<SavedOutput, 'pat
       p += length;
     }
     if (!ftyp || !mdat || !moov) fail('VIDEO_INVALID', 'Expected MP4 format, movie metadata and media data.');
-    const metadata = movieMetadata(moov), after = await handle.stat({ bigint: true });
+    const metadata = movieMetadata(moov,audio), after = await handle.stat({ bigint: true });
     if (total !== size || !sameFileIdentity(before, after) || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || before.size !== after.size) fail('VIDEO_CHANGED', 'Video changed during verification.');
     return { bytes: size, sha256: hash.digest('hex'), ...metadata };
   } finally { await handle.close(); }
 }
 const DownloadReceipt = z.object({ operationId: z.uuid(), taskId: z.string(), requestHash: z.string(), output: Output }).strict();
-type DownloadJob = Pick<Job,'episodeId'|'segmentId'|'operationId'|'requestHash'|'status'|'taskId'|'output'>;
-const outputPath = (job: DownloadJob) => `outputs/${job.episodeId}/${job.segmentId}-${job.operationId}.mp4`;
+type DownloadJob = {provider?:string;echoConflict?:boolean;materialCheck?:State['materialCheck']} & Pick<Job,'episodeId'|'segmentId'|'operationId'|'requestHash'|'status'|'taskId'|'output'>;
+const videoPath=(job:DownloadJob,review:boolean)=>(review?'.metasocli/yingman-review/':'outputs/') +
+  `${job.episodeId}/${job.segmentId}-${job.operationId}.mp4`;
+export const inReview=(job:DownloadJob)=>job.output?.path===videoPath(job,true);
+const outputPath=(job:DownloadJob)=>videoPath(job,job.provider==='yingman'
+  ? inReview(job)
+  : !!job.echoConflict);
 const downloadReceipt = (job: DownloadJob) => `.metasocli/receipts/${job.operationId}-download.json`;
+// Keep an unrelated or damaged file for inspection before recovering this original task.
+export async function preserveYingmanFile(root:string,job:DownloadJob){
+  if(job.provider!=='yingman')fail('OUTPUT_CONFLICT','Expected a Yingman task.');
+  const path=outputPath(job);
+  await rename(await projectPath(root,path),await projectPath(root,path+'.unverified-'+randomUUID()));
+}
 /** Cheap publication guard around the expensive MP4/receipt verification. */
 export async function outputVersion(root:string, job:Job) {
   const versions = await Promise.all([outputPath(job),downloadReceipt(job)].map(async path => {
@@ -162,8 +179,8 @@ export async function downloadVideo(root: string, job: DownloadJob, url: string,
     if (length && !response.headers.get('content-encoding') && Number(length) !== size) fail('DOWNLOAD_TRUNCATED', 'Video body does not match Content-Length.');
     await handle.sync(); await handle.close();
     const metadata = await inspectVideo(temp);
-    if (Math.abs(metadata.duration - duration) > 1) fail('VIDEO_DURATION', 'Downloaded video duration differs from the planned duration.');
-    if (ratio !== 'adaptive') {
+    if (job.provider!=='yingman' && Math.abs(metadata.duration - duration) > 1) fail('VIDEO_DURATION', 'Downloaded video duration differs from the planned duration.');
+    if (job.provider!=='yingman' && ratio !== 'adaptive') {
       const [w, h] = ratio.split(':').map(Number);
       if (Math.abs(metadata.width / metadata.height / (w! / h!) - 1) > 0.03) fail('VIDEO_RATIO', 'Downloaded video aspect ratio differs from the plan.');
     }
@@ -181,4 +198,67 @@ export async function downloadVideo(root: string, job: DownloadJob, url: string,
     await reader.cancel().catch(() => {}); reader.releaseLock(); await handle.close();
     if (!moved) await unlink(temp).catch(() => {});
   }
+}
+
+// Called under the original request lease. The journal bridges two separately
+// durable records. Until both commit, the verified source remains in place.
+export async function archiveYingman(root:string,job:State,persist:()=>Promise<void>,
+  verify:(file:string,output:SavedOutput)=>Promise<void>){
+  if(job.provider!=='yingman'||
+     job.status!=='downloaded'||!job.taskId||!job.credentialRef||!job.output)
+    fail('OUTPUT_CONFLICT','归档条件未满足。');
+  const identity=canonicalSha256([job.projectId,job.planHash,job.operationId,job.credentialRef,job.taskId,job.requestHash]);
+  const original=job.archive?.original??job.output;
+  const final={...original,path:videoPath(job,false)};
+  const same=(a:unknown,b:unknown)=>canonicalSha256(a)===canonicalSha256(b);
+  if(original.path!==videoPath(job,true)||(job.archive&&job.archive.identity!==identity)||
+    !(same(job.output,original)||same(job.output,final)))
+    fail('OUTPUT_CONFLICT','归档记录与操作不符。');
+  const source=()=>projectPath(root,original.path),target=()=>projectPath(root,final.path);
+  const receipt=()=>projectPath(root,downloadReceipt(job));
+  const evidence=(output:SavedOutput)=>({operationId:job.operationId,taskId:job.taskId,requestHash:job.requestHash,output});
+  const receiptNow=async()=>parse(DownloadReceipt,await readJson(await receipt()));
+  const checkFile=async(out:SavedOutput)=>{
+    const actual=await inspectVideo(await projectPath(root,out.path));
+    if(!same(out,{...actual,path:out.path}))fail('OUTPUT_CHANGED','归档文件与原片不符，保留现场。');
+  };
+  if(!job.archive){
+    await reconcileOutput(root,job,true);
+    if(await exists(await target()))fail('OUTPUT_CONFLICT','归档目标已被占用。');
+    job.archive={identity,original};await persist();
+  }
+  const saved=await receiptNow();
+  if(!(same(saved,evidence(original))||same(saved,evidence(final))))
+    fail('OUTPUT_CONFLICT','下载回执与本次归档不符。');
+  if(await exists(await source())){
+    await checkFile(original);
+    await verify(await source(),original);
+  }else if(!same(job.output,final)||!same(saved,evidence(final)))
+    fail('ARCHIVE_SOURCE_MISSING','归档尚未提交，原片缺失。');
+  if(!await exists(await target())){
+    await mkdir(dirname(await target()),{recursive:true});
+    const staged=await projectPath(root,final.path+'.archive-'+randomUUID()+'.part');
+    try{
+      await copyFile(await source(),staged,constants.COPYFILE_EXCL);
+      const actual=await inspectVideo(staged);
+      if(actual.sha256!==original.sha256||actual.bytes!==original.bytes)fail('OUTPUT_CHANGED','归档副本与原回执不符。');
+      if(await exists(await target()))fail('OUTPUT_CONFLICT','归档目标已被占用。');
+      await rename(staged,await target());
+    }finally{await unlink(staged).catch(e=>{if(!isCode(e,'ENOENT'))throw e;});}
+  }
+  await checkFile(final);
+  const handle=await open(await target(),'r+');
+  try{await handle.sync();}finally{await handle.close();}
+  await syncDirectory(dirname(await target()));
+  if(!same(saved,await receiptNow()))fail('OUTPUT_CONFLICT','归档期间下载回执发生变化。');
+  if(!same(saved,evidence(final)))await writeJson(await receipt(),evidence(final));
+  const published={...job,output:final};
+  await reconcileOutput(root,published,true);
+  await verify(await target(),final);
+  job.output=final;await persist();
+  if(await exists(await source())){
+    await checkFile(original);
+    await unlink(await source());await syncDirectory(dirname(await source()));
+  }
+  delete job.archive;await persist();
 }

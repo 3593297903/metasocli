@@ -22,7 +22,7 @@ const run:AvCommand = async (tool,args) => {
   }
   return (await execute(executable,args,{windowsHide:true,timeout:120000,maxBuffer:256*1024,encoding:'utf8'})).stdout;
 };
-export async function verifyAv(file:string, output:SavedOutput, command:AvCommand=run, requireAudio=true) {
+export async function verifyAv(file:string, output:SavedOutput, command:AvCommand=run, requireAudio=true, audio?: (present:boolean)=>void) {
   try {
     try {
       const probe = JSON.parse(await command('ffprobe',['-v','error','-protocol_whitelist','file,pipe','-f','mov','-show_entries','stream=codec_type','-of','json',file]));
@@ -33,7 +33,7 @@ export async function verifyAv(file:string, output:SavedOutput, command:AvComman
       if(!isCode(error,'ENOENT'))throw error;
     }
     await command('ffmpeg',['-nostdin','-v','error','-xerror','-protocol_whitelist','file,pipe','-f','mov','-i',file,'-map','0:v','-map',requireAudio?'0:a':'0:a?','-f','null','-']);
-    if ((await inspectVideo(file)).sha256!==output.sha256) return {passed:false,reason:'OUTPUT_CHANGED'};
+    if ((await inspectVideo(file,audio)).sha256!==output.sha256) return {passed:false,reason:'OUTPUT_CHANGED'};
     return {passed:true};
   } catch (error) {
     return {passed:false,reason:isCode(error,'ENOENT')?'AV_TOOL_UNAVAILABLE':'AV_VERIFICATION_FAILED'};

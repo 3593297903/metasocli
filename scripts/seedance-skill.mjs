@@ -5,15 +5,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 
 export const seedanceEntries = {
-  ycy480sd2: { trigger: '$ycy480sd2.5', purpose: 'video', model: 'seedance-2.5-face-full-5s-480p' },
-  ycy720sd2: { trigger: '$ycy720sd2.5', purpose: 'video', model: 'seedance-2.5-face-full-5s-720p' },
+  ycy480sd2: { trigger: '$ycy480sd2.5', purpose: 'video', model: 'seedance-2.5-i30-a10-v10-noface-v2-480p' },
+  ycy720sd2: { trigger: '$ycy720sd2.5', purpose: 'video', model: 'seedance-2.5-i30-a10-v10-noface-v2-720p' },
   yiciyuang2: { trigger: '$yiciyuang2.5cli', purpose: 'story' },
+  yingman2: { trigger:'$yingman2.5sd', purpose:'story', provider:'yingman' },
+  ym2: { trigger:'$ym2.5sd720p9:16', purpose:'video', provider:'yingman', model:'seedance-2.5-special1' },
 };
 const absolutePath = z.string().refine(isAbsolute, 'Expected an absolute path');
 const requestSchema = z.object({
   entry: z.enum(Object.keys(seedanceEntries)),
   message: z.string().min(1),
-  intent: z.enum(['select', 'discuss', 'status', 'prepare', 'generate']),
+  intent: z.enum(['select', 'discuss', 'status', 'prepare', 'generate','assets','collect','continue']),
+  deliveryRoot:absolutePath.optional(),preparation:z.uuid().optional(),
   selectedInUI: z.boolean().optional(),
   root: absolutePath.optional(),
   prior: z.object({ root: absolutePath, message: z.string(), selectedInUI: z.boolean().optional() }).strict().optional(),
@@ -23,7 +26,7 @@ const requestSchema = z.object({
 
 // The Skill supplies intent after reading the user's own message. These checks
 // also reject frequent ambiguous matches made by Codex's dotted-name parser.
-const tokens = /\$(?:ycy|yiciyuang)[a-zA-Z0-9_.-]*/giu;
+const tokens = /\$(?:(?:ym|yingman)[a-zA-Z0-9_.:：-]*|(?:ycy|yiciyuang)[a-zA-Z0-9_.-]*)/giu;
 function plainInstruction(text) {
   return text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`|“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"/gu, ' ').trim();
 }
@@ -45,10 +48,93 @@ function isDiscussion(text) {
     !negated.test(clause) && /生成|制作|做成视频|出片/u.test(clause));
 }
 
+async function yingmanDecision(input,entry){
+  const no={status:'no_submission'},model=seedanceEntries.ym2.model;
+  const text=input.message.trim(),prefix=text.startsWith(entry.trigger)&&!/^[\p{N}a-zA-Z_.:：/-]/u.test(text.slice(entry.trigger.length));
+  const command=(prefix?text.slice(entry.trigger.length):text).trim();
+  const explicit=prefix||input.selectedInUI===true;
+  const choosing=entry.purpose==='story'&&explicit&&['prepare','select'].includes(input.intent);
+  // A separately pasted script may contain examples or dialogue on subsequent lines.
+  const instruction=choosing?command.split(/\r?\n/u,1)[0]:command;
+  if(instruction.includes('$')||input.intent==='discuss'||isDiscussion(instruction))return no;
+  const {storySelection,parseYingmanScope,yingmanCommand}=await import('../dist/yingman/instructions.js');
+  const {loadStory}=await import('../dist/core/project.js');
+  const {exists,samePath,safePath}=await import('../dist/storage/paths.js');
+  const {seedPath,prepare}=await import('../dist/seedance/store.js');
+  const {writeJson}=await import('../dist/storage/io.js');
+  const {canonicalSha256}=await import('../dist/storage/canonical.js');
+  const root=input.root?await realpath(await safePath(input.root)):undefined;
+  if(!prefix&&input.prior&&(entry.purpose!=='video'||!root||!samePath(await realpath(input.prior.root),root)||input.prior.message.trim()!==entry.trigger))return no;
+  const story=root&&await exists(resolve(root,'metasocli.yaml'))?await loadStory(root):undefined;
+  if(choosing){
+    if(story)await storySelection(root,story,true);
+    return {status:'prepare_story',root,projectId:story?.projectId};
+  }
+  if(!explicit&&!input.prior&&(!story||!await storySelection(root,story)))return no;
+  if(entry.purpose==='video'&&(!command||input.intent==='select'))return {status:'model_selected',model};
+  const parsed=yingmanCommand(command);
+  if(!parsed||!root||!story)return no;
+  if(parsed.action==='assets'&&['assets','generate'].includes(input.intent)){
+    let plan;
+    if(input.preparation){
+      const {readPreparation,preparedPlan}=await import('../dist/images/preparation.js');
+      plan=await preparedPlan(root,await readPreparation(root,input.preparation));
+    }else{
+      const {createImagePlan,loadImageProfile}=await import('../dist/images/planning.js');
+      if(!story.assets.some(a=>a.recipe.kind!=='narration'))return {status:'no_image_recipes',root,projectId:story.projectId};
+      ({plan}=await createImagePlan(root,{allEpisodes:true,profile:await loadImageProfile(),submissionMode:'all-ready'}));
+    }
+    return {status:'run',args:['images','run','--root',root,'--plan',plan.planId,'--confirm','--summary']};
+  }
+  const args=['video','run','--root',root,'--provider','yingman','--model',model];
+  let otherHeld;
+  if(parsed.action==='continue'&&['continue','generate'].includes(input.intent)){
+    const {unfinishedSubmissions}=await import('../dist/yingman/collection.js');
+    const {pending:candidates,held}=await unfinishedSubmissions(root);
+    const choices=parsed.batch?candidates.filter(p=>p.batchId===parsed.batch):candidates;
+    if(choices.length!==1){
+      const records=held.filter(r=>!parsed.batch||r.batchId===parsed.batch);
+      const status=choices.length?'batch_required':records.some(r=>r.reason.includes('待核对'))?'submission_review_required':
+        records.some(r=>r.issue?.code==='LOCK_BUSY')?'submission_in_progress':'no_pending_submission';
+      return {status,batches:choices,held:records};
+    }
+    if(!parsed.batch)otherHeld=held.filter(r=>r.batchId!==choices[0].batchId);
+    args.push('--batch',choices[0].batchId,'--expect-scope',choices[0].scopeHash,'--confirm','--submit-only','--continue-submission');
+  }else{
+    if(!parsed.scope||!({generate:['generate'],preview:['prepare'],collect:['collect','status']}[parsed.action]??[]).includes(input.intent))return no;
+    const catalog=parsed.action==='collect'?await (await import('../dist/yingman/collection.js')).collectionCatalog(root,story):story;
+    const selection=parseYingmanScope(catalog,parsed.scope);
+    if(!selection||input.episodes&&input.selection)return no;
+    // Optional caller hints must agree exactly with what the user said.
+    if(input.selection){
+      const hint=JSON.parse((await readFile(input.selection,'utf8')).replace(/^\uFEFF/u,''));
+      if(canonicalSha256(hint)!==canonicalSha256(selection))return no;
+    }
+    if(input.episodes){
+      if(parsed.scope.includes('段')||parsed.scope.includes('/')||
+        JSON.stringify(input.episodes)!==JSON.stringify(selection.episodes.map(e=>e.episodeId)))return no;
+    }
+    if(parsed.action==='generate'){
+      const plan=await prepare(root,model,1,{selection});
+      args.push('--batch',plan.batchId,'--expect-scope',plan.scopeHash,'--confirm','--submit-only');
+    }else{
+      const file=await seedPath(root,'selections/'+canonicalSha256(selection)+'.json');
+      await writeJson(file,selection);
+      if(parsed.action==='collect')return {status:'run',args:['yingman','collect','--root',root,'--selection',file,
+        ...(parsed.wait?['--wait']:[]),...(parsed.version?['--version',String(parsed.version)]:[]),...(parsed.allVersions?['--all-versions']:[])]};
+      args.push('--selection',file);
+    }
+  }
+  if(input.deliveryRoot&&args.includes('--submit-only')&&!samePath(input.deliveryRoot,root))args.push('--delivery-root',input.deliveryRoot);
+  return {status:'run',model,args,otherHeld};
+}
+
 export async function skillDecision(value) {
   const input = requestSchema.parse(value);
   const entry = seedanceEntries[input.entry];
   const expected = entry.trigger;
+  if(entry.provider==='yingman')return yingmanDecision(input,entry);
+  if(['assets','collect','continue'].includes(input.intent))return {status:'no_submission'};
   const requestTokens = input.message.match(tokens) ?? [];
   let selected = mentioned(input.message, expected, input.selectedInUI);
   if (!selected && requestTokens.length === 0 && input.prior && input.root) {
@@ -84,11 +170,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const decision = await skillDecision(packet);
     if (decision.status === 'run') {
       const cli = fileURLToPath(new URL('../dist/cli/main.js', import.meta.url));
-      const child = spawn(process.execPath, [cli, ...decision.args], { stdio: 'inherit', windowsHide: true });
+      const merge=!!decision.otherHeld?.length;
+      const child = spawn(process.execPath, [cli, ...decision.args], { stdio: merge?['ignore','pipe','inherit']:'inherit', windowsHide: true });
+      let stdout='';
+      if(merge)child.stdout.setEncoding('utf8').on('data',chunk=>{stdout+=chunk;});
       process.exitCode = await new Promise((done, reject) => {
         child.once('error', reject);
-        child.once('exit', code => done(code ?? 1));
+        child.once('close', code => done(code ?? 1));
       });
+      if(merge){
+        const result=JSON.parse(stdout);
+        result.held=[...(result.held??[]),...decision.otherHeld];
+        console.log(JSON.stringify(result));
+      }
     } else {
       console.log(JSON.stringify(decision));
     }

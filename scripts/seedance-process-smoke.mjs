@@ -127,7 +127,9 @@ const mixed=media.map(a=>a.path==='assets/z.png'?{...a,path:'assets/z.image'}:a)
 const missing=row('s1',{assets:[{...media[0],path:'assets/absent.png'}]});
 try {
   await test('selected-and-models',{},async c=>{
-    const root=await story(c,{'ep-2':[missing,row('s3',{assets:mixed,requireAudio:true}),row('s5',{assets:mixed,duration:29.2,requireAudio:true})]});
+    const assets = await Promise.all(mixed.map(async a => a.mime.startsWith('image/') ? a :
+      {...a, url:c.references.add(await fs.readFile(join(fixtureDir,basename(a.path))),a.mime)}));
+    const root=await story(c,{'ep-2':[missing,row('s3',{assets,requireAudio:true}),row('s5',{assets,duration:29.2,requireAudio:true})]});
     const scope=await selection('two',{'ep-2':['s3','s5']});
     const packet=join(base,'skill.json');
     const plain={entry:'ycy480sd2',root,selection:scope[1],intent:'generate'};
@@ -139,11 +141,17 @@ try {
     for(const [index,res] of ['480p','720p'].entries()){
       const args=start(res,...scope);
       const preview=success(await execute(c,root,args).ended);
+      assert.equal(c.references.uploads.length,index===0?0:2);
       assert.equal(createCount(c),index*2);assert.deepEqual(preview.segments.map(s=>s.segmentId),['s3','s5']);
-      const result=success(await execute(c,root,[...args,'--confirm'],index===0?packet:undefined).ended);
+      if(res==='720p') await fs.writeFile(packet,JSON.stringify({...plain,entry:'ycy720sd2',message:'$ycy720sd2.5 生成第2集第3、5段'}));
+      const result=success(await execute(c,root,[],packet).ended);
       assert.deepEqual(result.segments.map(s=>s.segmentId),['s3','s5']);
       assert.equal(createCount(c),index*2+2);
-      for(const segment of result.segments) await checkOutput(c,segment,root);
+      assert.equal(c.references.uploads.length,2,'Two images shared by both segments and both models');
+      for(const segment of result.segments){
+        assert.equal(segment.model,model(res));
+        await checkOutput(c,segment,root);
+      }
       const again=success(await execute(c,root,['--batch',result.batchId,'--confirm']).ended);
       assert.deepEqual(again.segments.map(s=>s.operationId),result.segments.map(s=>s.operationId));
       assert.equal(createCount(c),index*2+2);
@@ -154,10 +162,12 @@ try {
     assert.equal(createCount(c),4);
   });
   await test('ordered-episodes-and-urls',{},async c=>{
-    const frames=media.slice(0,2).map((a,i)=>({...a,role:i?'last_frame':'first_frame',url:'https://assets.example/'+i+'.png'}));
+    const frames=await Promise.all(media.slice(0,2).map(async(a,i)=>({...a,role:i?'last_frame':'first_frame',
+      url:c.references.add(await fs.readFile(join(fixtureDir,basename(a.path))),a.mime)})));
     const root=await story(c,{'ep-3':[row('s2',{assets:frames})],'ep-4':[row('s4')]});
     const r=success(await execute(c,root,start('480p','--episodes','ep-4,ep-3','--confirm')).ended);
     assert.deepEqual(r.segments.map(s=>s.episodeId),['ep-4','ep-3']);
+    assert.equal(c.references.uploads.length,0);
     assert.equal(createCount(c),2);for(const s of r.segments) await checkOutput(c,s,root);
   });
   await test('partial-ready-batch',{},async c=>{

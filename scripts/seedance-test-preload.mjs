@@ -8,6 +8,8 @@ if (fixture.protocol !== 'http:' || fixture.hostname !== '127.0.0.1') throw Erro
 const origins = new Map([
   ['https://api.yiciyuang.com', 'api'],
   ['https://seedance-cdn.example', 'cdn'],
+  ['https://file.sang.pub', 'image-host'],
+  ['https://seedance-refs.example', 'references'],
 ]);
 const wallDate = Date;
 let offset = 0;

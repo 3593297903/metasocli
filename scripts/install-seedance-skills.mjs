@@ -7,10 +7,11 @@ import { withSkillService } from './seedance-codex-skills.mjs';
 import { seedanceEntries } from './seedance-skill.mjs';
 
 const installRoot = await realpath(dirname(dirname(fileURLToPath(import.meta.url))));
-const entries = Object.keys(seedanceEntries);
+const ym = process.argv[3]==='--yingman';
+const entries = Object.keys(seedanceEntries).filter(id=>(seedanceEntries[id].provider==='yingman')===ym);
 const scope = process.argv[2];
-if (!['--repo', '--user'].includes(scope) || process.argv.length !== 3) {
-  throw Error('Usage: node scripts/install-seedance-skills.mjs --repo|--user');
+if (!['--repo', '--user'].includes(scope) || process.argv.length !== (ym?4:3)) {
+  throw Error('Usage: node scripts/install-seedance-skills.mjs --repo|--user [--yingman]');
 }
 if (JSON.parse(await readFile(join(installRoot, 'package.json'), 'utf8')).name !== 'metasocli') {
   throw Error('Unknown installation owner');
@@ -31,6 +32,38 @@ const root = scope === '--repo' ? installRoot : await realpath(homedir());
 const discovery = await checkedDirectory(await checkedDirectory(root, '.agents'), 'skills');
 const prepared = [];
 const sha256 = value => createHash('sha256').update(value).digest('hex');
+// Exact v0.2.3 Yingman wrappers and YAML. Normalize only links rooted in
+// this installation, after verifying the prep body's original checksum.
+const legacyYM={
+  yingman2:[
+    ['0acee9d66e62e81295cb34b5584c6a791372af8614d29155a3c9a33eceaa90bb','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],
+    ['74b26e891c6d56ed0d8b08ef9012297da6be8967950ac2bc264c6e5c89005f90','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],
+    ['bb15a52ec8ad6126b0e69275e02dd75b82dc3be775a93b7c440e99245117487a','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03']],
+  ym2:[
+    ['ab4c8606f58564ef6e729d44b3103d504dbfb73e3aa6490c876e6728d2c62aa3','750b6dd18dbb8ce1eacb14fc27ac7af6ed6c088554b602920ca7581d1cbbe3b1'],
+    ['5f1a5e3310eaad8f22820aaea84abca12b87e09adce0c486d1dae4a64a0b3c75','f281ce96242df12e5a7042b66972e42abc8356da7d13be55de85be4c1d104dbf']]
+};
+function knownYingman(id,wrapper,yaml){
+  const yamlHash=sha256(yaml);
+  if(id==='yingman2'){
+    const match=wrapper.match(/(<!-- metasocli-prep-sha256 ([a-f0-9]{64}) -->)\n([\s\S]+)$/u);
+    if(!match||sha256(match[3])!==match[2])return false;
+    wrapper=wrapper.replace(match[1],'<!-- verified -->');
+  }
+  if(scope==='--user'){
+    const prefix=installRoot.replaceAll('\\','/')+'/';
+    if([...wrapper.matchAll(/\]\(<([^>]+)>\)/gu)].some(m=>!m[1].startsWith(prefix)))return false;
+    wrapper=wrapper.replaceAll('(<'+prefix,'(<../../../');
+  }
+  const wrapperHash=sha256(wrapper);
+  return legacyYM[id].some(([w,y])=>w===wrapperHash&&y===yamlHash);
+}
+async function checkedText(path){
+  const stat=await lstat(path);
+  if(!stat.isFile()||stat.nlink!==1||relative(path,await realpath(path)))throw Error('Unsafe entry at '+path);
+  return readFile(path,'utf8');
+}
+const updates=[];
 for (const id of entries) {
   if (scope === '--user') {
     const other = join(root, '.codex', 'skills', id);
@@ -62,7 +95,14 @@ for (const id of entries) {
   let previousWrapper;
   if (already) {
     if (!already.isDirectory() || relative(dest, await realpath(dest))) throw Error('Unexpected skill path '+dest);
-    for (const [name, expected] of [['SKILL.md', wrapper], ['agents/openai.yaml', yaml]]) {
+    if(ym){
+      const a=join(dest,'SKILL.md'),b=join(dest,'agents','openai.yaml');
+      const old=await checkedText(a),ui=await checkedText(b);
+      if(old!==wrapper||ui!==yaml){
+        if(!knownYingman(id,old,ui))throw Error('Existing entry differs at '+dest);
+        updates.push({path:a,old,next:wrapper},{path:b,old:ui,next:yaml});
+      }
+    }else for (const [name, expected] of [['SKILL.md', wrapper], ['agents/openai.yaml', yaml]]) {
       const path = join(dest, name);
       if (!(await lstat(path)).isFile() || relative(path, await realpath(path))) throw Error('Existing entry differs at '+path);
       const actual=await readFile(path,'utf8');
@@ -78,6 +118,33 @@ for (const id of entries) {
   }
   prepared.push({id, dest, already: !!already, previousWrapper, wrapper, yaml});
 }
+async function upgradeYingman(){
+  if(!updates.length)return;
+  const stage=await mkdtemp(join(discovery,'.ym-upgrade-'));
+  const applied=[];
+  let preserve=false;
+  try{
+    for(const [i,u] of updates.entries()){
+      u.backup=join(stage,i+'.old');u.staged=join(stage,i+'.next');
+      await writeFile(u.backup,u.old);await writeFile(u.staged,u.next);
+    }
+    for(const u of updates){
+      if(await checkedText(u.path)!==u.old)throw Error('Entry changed at '+u.path);
+      if(u.next===u.old)continue;
+      await rename(u.staged,u.path);applied.push(u);
+    }
+  }catch(error){
+    preserve=true;
+    for(const u of applied.reverse()){
+      if(await checkedText(u.path)!==u.next)throw Error('Concurrent edit, backups in '+stage);
+      await rename(u.backup,u.path);
+    }
+    preserve=false;throw error;
+  }finally{
+    if(!preserve&&dirname(stage)===discovery)await rm(stage,{recursive:true,force:true});
+  }
+}
+await upgradeYingman();
 for (const item of prepared) {
   if (!item.already || item.previousWrapper!==undefined) {
     const stage = await mkdtemp(join(discovery, '.'+item.id+'-'));

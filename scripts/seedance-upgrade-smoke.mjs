@@ -57,7 +57,9 @@ export async function upgradeScenarios(h){
       assert.equal(delivered(await step(action,fn,0)).operationId,child.operationId);
     }
     assert.deepEqual(context().orders.map(o=>o.params.prompt),[prompt.replace('参考图1','@图1'),prompt]);
-    assert.deepEqual(context().orders.map(o=>o.parts[0].sha256),[first.sha256,first.sha256]);
+    assert.equal(context().orders[0].parts[0].sha256,first.sha256);
+    const [imageUrl]=context().orders[1].params.referenceImages;
+    assert.equal(digest(context().references.files.get(imageUrl).bytes),first.sha256);
     context().extra={actions,parentOperation:parent.operationId,parentBatch:parent.planId,parentHash:parent.requestHash,
       childOperation:child.operationId,childBatch:child.operationBatchId,childHash:child.requestHash,
       parentStatus:parent.status,childStatus:child.status,received:context().orders.map(o=>o.params.prompt),output:child.output.absolutePath};
@@ -215,11 +217,11 @@ export async function rejectionScenarios(h){
     ['no-body',null,false,'none']
   ];
   for(const [name,error,json,expected] of cases)await probe('422-'+name,async()=>{
-    const files=assets.map((a,i)=>json?{...a,url:'https://assets.example.test/ref'+i}:a);
+    const files=assets.map((a,i)=>json?{...a,url:context().references.add(bytes[i],a.mime)}:a);
     const root=await fixture('Reject-'+name,[{id:'s1',prompt:'镜头 @图1。',seedance:{assets:files}}]);
     for(const [i,a] of files.entries())await fs.writeFile(join(root,a.path),bytes[i]);
     context().rejection=error===null?null:{code:'INVALID_MEDIA',...error};
-    const args=seed('--episodes','ep-1','--confirm');
+    const args=['--model',json?model('480p'):'seedance-2.5-face-full-5s-480p','--episodes','ep-1','--confirm'];
     const result=single(await run(root,args)),diag=result.issue.message;
     assert.equal(result.status,'failed');assert.match(diag,/HTTP 422/);
     if(error)assert.match(diag,/INVALID_MEDIA/);

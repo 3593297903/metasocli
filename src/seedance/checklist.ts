@@ -2,16 +2,23 @@ import { loadStory } from '../core/project.js';
 import { readEpisodeSource } from '../core/planning.js';
 import { fail, publicError } from '../core/errors.js';
 import { seedCounts, type SeedRole } from '../contracts/story.js';
-import { orderedBindings, prepareInputs, verifiedFile } from './request.js';
+import { originalLines } from '../yingman/source.js';
+import { checkedMultipart } from '../yingman/client.js';
+import { YM, orderedBindings, prepareInputs, verifiedFile } from './request.js';
 
 /** Local, model-independent review; no plan, credentials or generation side effects. */
-export async function seedChecklist(root:string, episodeId:string) {
+export async function seedChecklist(root:string, episodeId:string,ym=false,ids?:string[]) {
   const story=await loadStory(root);
   const episode=story.episodes.find(e=>e.id===episodeId);
   if(!episode)fail('EPISODE_MISSING','Unknown episode '+episodeId);
+  if(ids?.some(id=>!episode.segments.some(s=>s.id===id)))fail('SEGMENT_MISSING','Unknown selected segment.');
   const source=await readEpisodeSource(root,episode);
+  const original=ym?(await originalLines(root,story,episodeId,ids??episode.segments.map(s=>s.id))).episodes.find(e=>e.id===episodeId)!:episode;
   const segments=[];
   for(const segment of episode.segments) {
+    if(ids&&!ids.includes(segment.id))continue;
+    const raw=original.segments.find(s=>s.id===segment.id)!;
+    const files:Blob[]=[];let prompt:string|undefined,bytes:number|undefined;
     const issues:{code:string;message:string}[]=[];
     const ordinals=new Map<SeedRole,number>();
     const assets=[];
@@ -22,7 +29,7 @@ export async function seedChecklist(root:string, episodeId:string) {
       try {
         if(problem)fail('ASSET_ROLE',problem);
         if(!asset)fail('MISSING_ASSET','Missing registered asset '+assetId);
-        await verifiedFile(root,asset);
+        files.push(await verifiedFile(root,asset));
       }catch(error){issue=publicError(error);issues.push(issue);}
       assets.push({role,ordinal,assetId,path:asset?.path,mime:asset?.mime,sha256:asset?.sha256,
         status:issue?(issue.code==='MISSING_ASSET'?'missing':'invalid'):'ready',issue});
@@ -31,10 +38,13 @@ export async function seedChecklist(root:string, episodeId:string) {
     try{
       const span=source.slice(segment.start,segment.end);
       if(episode.kind==='script'?!segment.prompt.includes(span):segment.prompt!==span) fail('SOURCE_CHANGED','Imported prompt differs from its source span.');
-      if(!issues.length)promptHash=prepareInputs(story,segment).promptHash;
+      if(!issues.length){
+        const request=prepareInputs(story,raw,ym);promptHash=request.promptHash;
+        if(ym){prompt=request.prompt;bytes=(await checkedMultipart(root,{model:YM,...request},files)).payload.body.size;}
+      }
     }catch(error){issues.push(publicError(error));}
-    segments.push({episodeId,segmentId:segment.id,targetDuration:segment.targetDurationSeconds??segment.duration,duration:segment.duration,
-      ratio:segment.seedance?.ratio??segment.parameters.ratio,counts:seedCounts(segment),assets,sourcePromptHash:segment.promptHash,promptHash,narration:segment.narration,
+    segments.push({...(ym?{sourcePrompt:raw.prompt,prompt,bytes}:{}),episodeId,segmentId:segment.id,targetDuration:segment.targetDurationSeconds??segment.duration,duration:segment.duration,
+      ratio:segment.seedance?.ratio??segment.parameters.ratio,counts:seedCounts(segment),assets,sourcePromptHash:raw.promptHash,promptHash,narration:segment.narration,
       status:issues.length?'blocked':'ready',issues});
   }
   return {episodeId,segments};

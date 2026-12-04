@@ -9,7 +9,15 @@ import { sha256Hex } from '../storage/canonical.js';
 import { fail, isCode } from '../core/errors.js';
 import { publicHttps } from '../metaso/transport.js';
 
-export const Model = z.enum(['seedance-2.5-face-full-5s-480p','seedance-2.5-face-full-5s-720p']);
+export const YM = 'seedance-2.5-special1';
+export const Model = z.enum([
+  YM,
+  'seedance-2.5-i30-a10-v10-noface-v2-480p',
+  'seedance-2.5-i30-a10-v10-noface-v2-720p',
+  // Frozen plans and receipts keep the provider model used for their original submission.
+  'seedance-2.5-face-full-5s-480p',
+  'seedance-2.5-face-full-5s-720p',
+]);
 export type Model = z.infer<typeof Model>;
 export const resolution = (model: Model) => model.endsWith('-480p') ? '480p' : '720p';
 export const Request = z.object({
@@ -44,16 +52,17 @@ export function orderedBindings(story:Story, segment:StorySegment):Binding[] {
 }
 
 const PreparedInputs = Request.omit({model:true});
-export function prepareInputs(story:Story, s:StorySegment) {
+export function prepareInputs(story:Story, s:StorySegment, ym=false) {
   const assets:Asset[] = [];
   const labels = new Map<string,string>();
   let imageOrdinal=0;
   for(const binding of orderedBindings(story,s)) {
     if(binding.problem)fail('ASSET_ROLE',binding.problem);
     if(!binding.asset)fail('MISSING_ASSET','Missing registered asset '+binding.assetId+' for '+s.id);
-    assets.push(binding.asset);
+    const {url,...local}=binding.asset;
+    assets.push(ym?local:binding.asset);
     if(binding.role==='reference_image')imageOrdinal++;
-    if(binding.assetId) labels.set(binding.assetId,binding.role==='first_frame'?'首帧图片':binding.role==='reference_audio'?'参考音频1':'@图'+imageOrdinal);
+    if(binding.assetId) labels.set(binding.assetId,binding.role==='first_frame'?'首帧图片':binding.role==='reference_audio'?(ym?'@音频1':'参考音频1'):'@图'+imageOrdinal);
   }
   const counts=seedCounts(s);
   for(const role of seedRoles) {
@@ -68,18 +77,43 @@ export function prepareInputs(story:Story, s:StorySegment) {
   }
   if(sha256Hex(s.prompt)!==s.promptHash)fail('CONTENT_CHANGED','Changed source prompt in '+s.id);
   // Render legacy binding headers only. Free text and dialogue may literally discuss a reference image.
-  const prompt=s.prompt.replace(/\{\{ref:([^{}]+)\}\}/gu,(_m,id:string)=>labels.get(id)??fail('UNKNOWN_REFERENCE','Unbound asset in '+s.id))
+  // Quoted dialogue and examples are data, even if they spell a reference marker.
+  const literals:string[]=[];
+  let marker='\uE000';
+  while(s.prompt.includes(marker))marker+='\uE000';
+  const template=ym?s.prompt.replace(/“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"/gu,
+    text=>marker+(literals.push(text)-1)+'\uE001'):s.prompt;
+  let prompt=template.replace(/\{\{ref:([^{}]+)\}\}/gu,(_m,id:string)=>labels.get(id)??fail('UNKNOWN_REFERENCE','Unbound asset in '+s.id))
     .replace(/^(\s*(?:素材绑定|图片绑定|参考图序|图序)[：:][ \t]*)((?:参考图[1-9]\d*[ \t、,，]*)+)$/gmu,
       (_line,header:string,list:string)=>header+list.replace(/参考图(\d+)/gu,'@图$1'));
+  if(ym) {
+    const target=s.targetDurationSeconds??s.duration;
+    if(target<5||target>30||Math.ceil(target)!==s.duration)fail('YINGMAN_SECONDS',s.id+' 原目标 '+target+' 秒，必须为 5–30 秒并向上取整。');
+    if((s.seedance?.ratio??s.parameters.ratio)!=='9:16')fail('YINGMAN_RATIO',s.id+' 仅支持 9:16，未修改原构图。');
+    if(counts.first_frame||counts.last_frame||/@(?:参考)?(?:视频|video)\s*\d+|(?:严格|强制|必须).{0,6}(?:首帧|尾帧)/iu.test(prompt))
+      fail('YINGMAN_SEMANTICS','平台未确认视频编号或强制首尾帧语义。');
+    prompt=prompt.replace(/@图片(\d+)/gu,'@图$1')
+      .replace(/^([ \t]*(?:音频绑定|音序)[：:][ \t]*)((?:参考音频\d+[ \t、,，]*)+)$/gmu,
+        (_line,header:string,list:string)=>header+list.replace(/参考音频(\d+)/gu,'@音频$1'));
+    for(const [,n] of prompt.matchAll(/@音频(\d+)/gu))
+      if(!/^[1-9]\d*$/u.test(n!)||Number(n)>counts.reference_audio)fail('SEED_REFERENCE','音频序号与绑定不符。');
+    if(pictures===1 && story.assets.some(a=>a.recipe.kind==='character'&&a.recipe.assetId===s.references[0]?.assetId)
+      && !/造型|外观|外貌|服饰|服装|人物设定|五视图|形象|人设/u.test(prompt))
+      prompt+='\n素材说明：@图1 仅供人物外观和服装参考，镜头按原分镜构图。';
+    if(pictures&&!/@图\d/u.test(prompt))
+      prompt+='\n图序：'+Array.from({length:pictures},(_,i)=>'@图'+(i+1)).join('、');
+  }
   const refs=new Set([...prompt.matchAll(/@图(\d+)/gu)].map(m=>m[1]));
   if(/\{\{(?:ref:|\s*Node\b)/iu.test(prompt) || Array.from({length:pictures},(_,i)=>String(i+1)).some(n=>!refs.has(n)) || refs.size!==pictures)
     fail('SEED_REFERENCE','Prompt image ordinals must match the bound files in '+s.id);
+  if(ym)prompt=prompt.replace(/@图(\d+)/gu,'@图片$1')
+    .replace(new RegExp(marker+'(\\d+)\uE001','gu'),(_m,n:string)=>literals[Number(n)]!);
   return parse(PreparedInputs,{sourcePrompt:s.prompt,sourceHash:s.promptHash,prompt,promptHash:sha256Hex(prompt),
     duration:s.duration,targetDuration:s.targetDurationSeconds??s.duration,ratio:s.seedance?.ratio??s.parameters.ratio,
     requireAudio:s.seedance?.requireAudio??assets.some(a=>a.role==='reference_audio'),assets});
 }
 export function planRequest(story:Story, s:StorySegment, model:Model):Request {
-  return {model,...prepareInputs(story,s)};
+  return {model,...prepareInputs(story,s,model===YM)};
 }
 
 /** File-backed blobs check changes again while fetch streams them. Hash the same snapshot before creating an order. */
