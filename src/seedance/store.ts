@@ -4,22 +4,24 @@ import { readdir, realpath } from 'node:fs/promises';
 import { z } from 'zod';
 import { loadStory } from '../core/project.js';
 import { fail, publicError } from '../core/errors.js';
-import { Hash, Id, SeedAsset, parse, type Story } from '../contracts/story.js';
+import { Hash, Id, SeedInputs, SeedAsset, parse, type Story } from '../contracts/story.js';
 import { JobSchema, Output } from '../contracts/job.js';
 import { batchSelection } from '../jobs/batch-store.js';
 import { canonicalSha256, sha256Hex } from '../storage/canonical.js';
 import { readJson, writeJson } from '../storage/io.js';
 import { exists, projectPath, pathIdentity, samePath } from '../storage/paths.js';
 import { waitLease, withProjectWrite, type Lease } from '../storage/locking.js';
-import { YM, Model, Request, orderedBindings, planRequest } from './request.js';
+import { YM_LEGACY, isYingman, Model, Request, orderedBindings, planRequest } from './request.js';
 import { attempted, versionOrder } from '../yingman/versions.js';
 
 const issue=z.object({code:z.string(),message:z.string()});
 const binding=z.object({role:SeedAsset.shape.role,ordinal:z.number().int().positive(),sha256:Hash,assetId:Id.optional(),recipeHash:Hash.optional()}).strict();
-const entry=z.object({episodeId:Id,segmentId:Id,requestHash:Hash,request:Request.optional(),bindings:z.array(binding).optional(),issue:issue.optional()}).strict();
+const entry=z.object({episodeId:Id,segmentId:Id,sourceSegment:SeedInputs.shape.sourceSegment,requestHash:Hash,request:Request.optional(),bindings:z.array(binding).optional(),issue:issue.optional()}).strict();
 const Route=z.enum(['auto','圆-BD']);
 const scope=z.object({provider:z.literal('yingman').optional(),route:Route.optional(),version:z.literal(1),projectId:z.uuid(),model:Model,concurrency:z.number().int().min(1).max(2),items:z.array(entry).min(1)}).strict();
-const Plan=scope.extend({batchId:z.uuid(),scopeHash:Hash}).refine(p=>p.model===YM ? p.provider==='yingman'&&!!p.route : !p.provider&&!p.route);
+const Plan=scope.extend({batchId:z.uuid(),scopeHash:Hash}).refine(p=>
+  p.items.every(i=>!i.request||i.request.model===p.model) &&
+  (isYingman(p.model) ? p.provider==='yingman'&&!!p.route&&(p.model===YM_LEGACY||p.route==='auto') : !p.provider&&!p.route));
 export type SeedPlan=z.infer<typeof Plan>;
 export type Entry=z.infer<typeof entry>;
 const Correction=z.object({operationId:z.uuid(),planId:z.uuid(),requestHash:Hash,replacesPrepared:z.uuid().optional()}).strict();
@@ -33,7 +35,7 @@ const State=JobSchema.extend({
   createRejectionSource:z.literal('response').optional(),
   retryAfterAt:z.number().int().nonnegative().optional(),
   archive:z.object({identity:Hash,original:Output}).strict().optional(),
-  provider:z.enum(['yiciyuang','yingman']),route:Route.optional(), quotedPrice:z.number().optional(),uploads:z.array(z.object({durationMs:z.number().int().positive().optional(),bytes:z.number(),width:z.number().optional(),height:z.number().optional()})).optional(),echoConflict:z.boolean().optional(),completedAt:z.iso.datetime().optional(),queryFailures:z.number().optional(),model:Model,credentialRef:Hash.optional(),firstWindowReported:z.boolean().optional(),nextPollAt:z.number().optional(),successorId:z.uuid().optional(),correction:Correction.optional()}).refine(j=>j.model===YM ? j.provider==='yingman' && !!j.route && !j.correction : j.provider==='yiciyuang' && !j.route && !j.materialCheck && !j.archive);
+  provider:z.enum(['yiciyuang','yingman']),route:Route.optional(), quotedPrice:z.number().optional(),uploads:z.array(z.object({durationMs:z.number().int().positive().optional(),bytes:z.number(),width:z.number().optional(),height:z.number().optional()})).optional(),echoConflict:z.boolean().optional(),completedAt:z.iso.datetime().optional(),queryFailures:z.number().optional(),model:Model,credentialRef:Hash.optional(),firstWindowReported:z.boolean().optional(),nextPollAt:z.number().optional(),successorId:z.uuid().optional(),correction:Correction.optional()}).refine(j=>isYingman(j.model) ? j.provider==='yingman' && !!j.route && (j.model===YM_LEGACY||j.route==='auto') && !j.correction : j.provider==='yiciyuang' && !j.route && !j.materialCheck && !j.archive);
 export type State=z.infer<typeof State>;
 export const seedPath=(root:string,rel:string)=>projectPath(root,'.metasocli/seedance/'+rel);
 // Legacy heads keep their original paths. Both routes still share the content lock.
@@ -70,14 +72,14 @@ export async function prepare(root:string,model:Model,concurrency:number,input:{
     for(const {episodeId,segmentIds} of rows){
       const segments=story.episodes.find(e=>e.id===episodeId)!.segments.filter(s=>segmentIds.includes(s.id));
       let view:Story|undefined;
-      try{view=model===YM?await originalLines(root,story,episodeId,segmentIds):story;}catch{/* isolate the affected segments below */}
-      for(const {id:segmentId} of segments){
+      try{view=isYingman(model)?await originalLines(root,story,episodeId,segmentIds):story;}catch{/* isolate the affected segments below */}
+      for(const {id:segmentId,seedance} of segments){
         const row={episodeId,segmentId};
-        try{items.push({...row,...currentRequest(view??await originalLines(root,story,episodeId,[segmentId]),row,model)});}
+        try{items.push({...row,...(isYingman(model)&&seedance?.sourceSegment?{sourceSegment:seedance.sourceSegment}:{}),...currentRequest(view??await originalLines(root,story,episodeId,[segmentId]),row,model)});}
         catch(error){const issue=publicError(error);items.push({...row,issue,requestHash:canonicalSha256({projectId:story.projectId,...row,model,issue})});}
       }
     }
-    const body=scope.parse({...(model===YM?{provider:'yingman',route:'auto'}:{}),version:1,projectId:story.projectId,model,concurrency,items});
+    const body=scope.parse({...(isYingman(model)?{provider:'yingman',route:'auto'}:{}),version:1,projectId:story.projectId,model,concurrency,items});
     const scopeHash=canonicalSha256(body),index=await seedPath(root,'scopes/'+scopeHash+'.json');
     if(await exists(index))return readPlan(root,parse(z.uuid(),await readJson(index)),scopeHash);
     const plan={...body,scopeHash,batchId:randomUUID()};
@@ -313,14 +315,14 @@ export async function receipt(root:string,job:State,id:string,observed?:Pick<Sta
       const observation=observed&&{status:observed.status,rawStatus:observed.rawStatus,lastError:observed.lastError};
       if(await exists(file)){
         const prior=parse(Acceptance,await readJson(file));
-        if(!samePath(prior.root,root)||canonicalSha256(prior.identity)!==canonicalSha256(identity))fail('SEED_STATE','原始受理回执与故事根或操作不符。');
+        if((prior.model??YM_LEGACY)!==job.model||!samePath(prior.root,root)||canonicalSha256(prior.identity)!==canonicalSha256(identity))fail('SEED_STATE','原始受理回执与故事根或操作不符。');
         job.submittedAt=prior.submittedAt;
         if(source==='confirmed'){
           await writeJson(file,parse(Acceptance,{...prior,source,observed:observation}));
         }else observed=prior.observed;
       }else{
         job.submittedAt??=new Date(Date.now()).toISOString();
-        await writeJson(file,parse(Acceptance,{root:await realpath(root),identity,submittedAt:job.submittedAt,observed:observation,source}));
+        await writeJson(file,parse(Acceptance,{root:await realpath(root),model:job.model,identity,submittedAt:job.submittedAt,observed:observation,source}));
       }
     }
     await writeJson(link,job.operationId);
@@ -329,6 +331,7 @@ export async function receipt(root:string,job:State,id:string,observed?:Pick<Sta
   });
 }
 const Acceptance=z.object({
+  model:Model.optional(), // Pre-upgrade receipts were always special1.
   root:z.string().min(1),
   identity:z.object({projectId:z.uuid(),episodeId:Id,segmentId:Id,planId:z.uuid(),planHash:Hash,
     operationId:z.uuid(),requestHash:Hash,credentialRef:Hash,taskId:JobSchema.shape.taskId.unwrap()}).strict(),
@@ -344,7 +347,7 @@ export async function savedAcceptance(root:string,job:State){
   const path=await seedPath(root,'accepted/'+job.operationId+'.json');
   if(!await exists(path))return;
   const saved=parse(Acceptance,await readJson(path)),id=saved.identity.taskId;
-  if(!samePath(saved.root,root)||(job.taskId&&job.taskId!==id)||canonicalSha256(saved.identity)!==canonicalSha256(acceptanceIdentity(job,id)))
+  if((saved.model??YM_LEGACY)!==job.model||!samePath(saved.root,root)||(job.taskId&&job.taskId!==id)||canonicalSha256(saved.identity)!==canonicalSha256(acceptanceIdentity(job,id)))
     fail('SEED_STATE','受理回执与原账号、操作或任务号不符。');
   return saved;
 }
@@ -361,7 +364,7 @@ export async function restoreAcceptance(root:string,job:State){
 }
 export function initial(plan:SeedPlan,row:Entry):State{
   const now=new Date().toISOString();
-  return {schemaVersion:1,...(plan.model===YM?{provider:'yingman' as const,route:plan.route}:{provider:'yiciyuang' as const}),model:plan.model,operationId:randomUUID(),projectId:plan.projectId,planId:plan.batchId,
+  return {schemaVersion:1,...(isYingman(plan.model)?{provider:'yingman' as const,route:plan.route}:{provider:'yiciyuang' as const}),model:plan.model,operationId:randomUUID(),projectId:plan.projectId,planId:plan.batchId,
     planHash:plan.scopeHash,episodeId:row.episodeId,segmentId:row.segmentId,revision:0,inputHash:row.requestHash,requestHash:row.requestHash,
     attempt:1,status:'prepared',createdAt:now,updatedAt:now};
 }

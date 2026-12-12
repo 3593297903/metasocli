@@ -2,6 +2,8 @@
 
 两个入口使用相同的原文追溯、素材和请求计划模块，`kind` 明确区分行为。
 
+萤漫两种计费共用 `$yingman2.5sd` 的准备流程。原目标 4 秒至不足 5 秒的段填写 `"seedance":{"assets":[],"yingmanSeconds":true}`。该标记只允许登记短段，提交时仍需显式选择按秒入口。源清单的全剧编号可另存为 `seedance.sourceSegment`，例如 `{"id":"S080","ordinal":5}`，其中 `ordinal` 是原集内的段序。参见[萤漫操作说明](YINGMAN.md)。
+
 使用 `$yiciyuang2.5cli` 编写创艺坊草稿时，每个分镜保存 `"seedance":{"assets":[]}` 或带有直接素材的同名字段。下文中的 15 秒、9 张图和 Context IR 适用于 H3。创艺坊目标为 5–30 秒，保留小数目标并向上取整。每段最多 30 张普通参考图、10 条参考音频、10 段参考视频。项目图写入有序的 `references`，其他绑定写入 `seedance.assets`。完整规则见[准备 Skill](../skills/yiciyuang2/SKILL.md)。
 
 当前业务草稿的 `parameters.contextIr` 明确写 true。默认新计划或显式 `--workflow h3-inline-ir` 均将实际视频请求设为 `context_ir_enabled:true`；历史清单省略该字段或存有 false 不会被原地改写，新计划的 workflow 和请求哈希记录实际覆盖值。生成使用计划，不直接把旧清单中的 false 交给 API。

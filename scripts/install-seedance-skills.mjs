@@ -32,10 +32,12 @@ const root = scope === '--repo' ? installRoot : await realpath(homedir());
 const discovery = await checkedDirectory(await checkedDirectory(root, '.agents'), 'skills');
 const prepared = [];
 const sha256 = value => createHash('sha256').update(value).digest('hex');
-// Exact v0.2.3 Yingman wrappers and YAML. Normalize only links rooted in
+// Exact previous Yingman wrappers and YAML. Normalize only links rooted in
 // this installation, after verifying the prep body's original checksum.
 const legacyYM={
   yingman2:[
+    ['3005eca9e0d3a857bee4954eb16837910588c7a3146601bb9fea183929caf704','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],
+    ['8532eecaf8b37544cf5660ecafbf46dc2d5676854c502bbfbf065a7f208c8008','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],
     ['0acee9d66e62e81295cb34b5584c6a791372af8614d29155a3c9a33eceaa90bb','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],
     ['74b26e891c6d56ed0d8b08ef9012297da6be8967950ac2bc264c6e5c89005f90','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],
     ['bb15a52ec8ad6126b0e69275e02dd75b82dc3be775a93b7c440e99245117487a','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03']],
@@ -56,7 +58,7 @@ function knownYingman(id,wrapper,yaml){
     wrapper=wrapper.replaceAll('(<'+prefix,'(<../../../');
   }
   const wrapperHash=sha256(wrapper);
-  return legacyYM[id].some(([w,y])=>w===wrapperHash&&y===yamlHash);
+  return legacyYM[id]?.some(([w,y])=>w===wrapperHash&&y===yamlHash)??false;
 }
 async function checkedText(path){
   const stat=await lstat(path);

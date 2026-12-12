@@ -9,6 +9,7 @@ import { TaskId } from '../contracts/task.js';
 import { fail, isCode, publicError } from '../core/errors.js';
 import { YingmanClient } from './client.js';
 import { loadStory } from '../core/project.js';
+import { YM_LEGACY } from '../seedance/request.js';
 import { batchAttempt, batchAuthorized, fixedVersions, lockRequests, readPlan, savedAcceptance, stateFor,
   submissionChain, unattemptedYingman, unverifiedYingmanTask, type SeedPlan, type State } from '../seedance/store.js';
 import { collectYingmanOperation, recoverSubmissionRecord, recoverYingmanHistory } from '../seedance/run.js';
@@ -38,12 +39,16 @@ export async function submissionAttempts(root:string,plan:SeedPlan,bookings?:Sta
         operationId=conflict??orphan!.operationId;
         fail('RETRY_CONFLICT','原批次的双向授权链不完整：'+operationId);
       }
-      if(!chain.length){unfinished=true;continue;}
+      const noteUnsent=()=>{
+        if(plan.model===YM_LEGACY)held.push({...row,operationId,reason:'旧型号已停用，此段未发，请重新点名生成。'});
+        else unfinished=true;
+      };
+      if(!chain.length){noteUnsent();continue;}
       for(const record of chain){
         operationId=record.operationId;
         const job=await recoverSubmissionRecord(root,record);
         if(job.status==='prepared'){
-          if(unattemptedYingman(job)&&(!job.retryOf||job.planId===plan.batchId&&chain.length>1))unfinished=true;
+          if(unattemptedYingman(job)&&(!job.retryOf||job.planId===plan.batchId&&chain.length>1))noteUnsent();
           else held.push({...row,operationId,retryOf:job.retryOf,reason:'发起记录或原批次授权待核对',issue:job.lastError});
         }
         if(job.status==='submit_unknown'||job.status==='failed'&&!job.taskId||job.lastError?.code==='RETRY_SUPERSEDED'){
@@ -67,7 +72,7 @@ export async function unfinishedSubmissions(root:string){
     const plan=await readPlan(root,id);
     if(plan.route!=='auto'||!await batchAuthorized(root,plan,false))continue;
     const snapshot=await submissionAttempts(root,plan,bookings);
-    if(snapshot.unfinished)pending.push({batchId:id,scopeHash:plan.scopeHash});
+    if(snapshot.unfinished)pending.push({batchId:id,model:plan.model,scopeHash:plan.scopeHash});
     held.push(...snapshot.held);
   }
   return {pending,held};
@@ -143,7 +148,7 @@ export async function collectYingman(root:string,scope:CollectScope){
       }
       if(damaged.length)continue;
       const order=await fixedVersions(root,attempts);
-      const describe=(j:State)=>({operationId:j.operationId,taskId:j.taskId,startedAt:startedAt(j),acceptedAt:j.submittedAt,
+      const describe=(j:State)=>({model:j.model,operationId:j.operationId,taskId:j.taskId,startedAt:startedAt(j),acceptedAt:j.submittedAt,
         version:order.version(j),batches:[...new Set([j.planId,...pins.filter(b=>b.operationId===j.operationId).map(b=>b.batchId)])],status:j.status});
       const eligible=(jobs:State[])=>jobs.filter(j=>(!targetId||j.operationId===targetId)&&(!filterPlan||j.operationId===boundId));
       const details=async(j:State)=>{
@@ -181,7 +186,7 @@ export async function collectYingman(root:string,scope:CollectScope){
           if(!older.taskId||['failed','cancelled'].includes(older.status)){
             exceptions.push({...row,...describe(older),reason:older.status==='submit_unknown'?'受理待查':older.taskId?'原任务终止':'拒收',issue:older.lastError});continue;
           }
-          const notice=await uncollected(root,older,order.version(older));
+          const notice=await uncollected(root,older,order.version(older),story.episodes.find(e=>e.id===older.episodeId)?.segments.find(s=>s.id===older.segmentId)?.seedance?.sourceSegment?.ordinal);
           if(notice)reminders.push(notice);
         }
       }

@@ -6,8 +6,8 @@ import {initializeStory} from '../dist/core/project.js';
 import {ImageProfile} from '../dist/images/contracts.js';
 import {deflateSync} from 'node:zlib';
 export const digest=b=>createHash('sha256').update(b).digest('hex');
-export async function workflowFixture(parent,episodes=2,assets=2){
-  const root=join(parent,'故事 中文 space'),story=await initializeStory(root,'Synthetic workflow');const entries=[];
+export async function workflowFixture(parent,episodes=2,assets=2,name='Synthetic workflow'){
+  const root=join(parent,'故事 中文 space'),story=await initializeStory(root,name);const entries=[];
   const recipes=Array.from({length:assets},(_,i)=>({assetId:`asset-${i}`,kind:'character',prompt:`完整人物 ${i}。中文名称、资料、正侧背视图与材质。\n完整提示词保持。`,dependencies:[],exactText:[]}));
   for(let i=0;i<episodes;i++){
     const chosen=recipes.filter((_,n)=>n%episodes===i);if(!chosen.length)chosen.push(recipes[i%assets]);

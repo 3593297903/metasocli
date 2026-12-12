@@ -1,12 +1,13 @@
 import { fail } from '../core/errors.js';
 import { loadStory } from '../core/project.js';
+import { isYingman } from './request.js';
 import { batchAttempt, currentRequest, deliveryAttempt, frozenItem, historicalRendering, initial, matchesEntry,
   prepare, readPlan, save, seedOperation, stateFor, type Entry, type SeedPlan, type State } from './store.js';
 
 export type RenderPair={current:Entry;legacy:Entry};
 /** Only the known renderer change may bridge two independent content hashes. Asset bytes are not needed for lookup. */
 export async function renderPair(root:string,plan:SeedPlan,item:Entry,operation?:State):Promise<RenderPair|undefined>{
-  if(plan.model==='seedance-2.5-special1')return;
+  if(isYingman(plan.model))return;
   const older=historicalRendering(plan.projectId,item);
   if(older!==item)return {current:item,legacy:older};
   if(!item.request?.sourcePrompt.includes('参考图'))return;

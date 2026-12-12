@@ -9,6 +9,7 @@ import { fail, isCode, publicError } from '../core/errors.js';
 import { inReview, reconcileOutput } from '../jobs/video.js';
 import { readJson } from '../storage/io.js';
 import { exists, projectPath } from '../storage/paths.js';
+import { yingmanBilling } from '../seedance/request.js';
 import { readPlan, seedOperation, seedPath, type State } from '../seedance/store.js';
 
 type Row=Pick<State,'episodeId'|'segmentId'>;
@@ -57,7 +58,10 @@ export async function yingmanHistory(root:string,story:Story){
   for(const row of [...jobs.values(),...bindings]){
     const ids=episodes.get(row.episodeId)??new Set<string>();ids.add(row.segmentId);episodes.set(row.episodeId,ids);
   }
-  return {jobs,bindings,issues,episodes:[...episodes].map(([id,ids])=>({id,segments:[...ids].map(id=>({id}))}))};
+  return {jobs,bindings,issues,episodes:[...episodes].map(([id,ids])=>({id,segments:[...ids].map(segmentId=>{
+    const sourceSegment=story.episodes.find(e=>e.id===id)?.segments.find(s=>s.id===segmentId)?.seedance?.sourceSegment;
+    return {id:segmentId,...(sourceSegment?{seedance:{sourceSegment}}:{})};
+  })}))};
 }
 
 const quotePath=(path:string)=>/[$\x60"]/u.test(path)?"'"+path.replaceAll("'","''")+"'":'"'+path+'"';
@@ -66,7 +70,7 @@ export function operationCommand(root:string,job:State,local=false){
   return cli+' yingman collect --root '+quotePath(resolve(root))+' --operation '+job.operationId;
 }
 
-export async function uncollected(root:string,job:State,version?:number){
+export async function uncollected(root:string,job:State,version?:number,ordinal?:number){
   if(!job.taskId||['failed','cancelled'].includes(job.status))return;
   let lastKnown:string;
   if(job.archive||inReview(job))lastKnown='旧待核对原片，待归档';
@@ -81,9 +85,9 @@ export async function uncollected(root:string,job:State,version?:number){
     }catch(error){lastKnown=isCode(error,'OUTPUT_MISSING')?'曾取回，正式原片缺失':'本地交付记录冲突（'+publicError(error).code+'）';}
   }
   const ep=/^(?:ep|episode|e)[_-]?(\d+)$/iu.exec(job.episodeId),seg=/^(?:s|seg|segment)[_-]?(\d+)$/iu.exec(job.segmentId);
-  const scope=ep&&seg?'第'+Number(ep[1])+'集第'+Number(seg[1])+'段':job.episodeId+'/'+job.segmentId;
+  const scope=ep&&seg?'第'+Number(ep[1])+'集第'+(ordinal??Number(seg[1]))+'段':job.episodeId+'/'+job.segmentId;
   const command=version?'取回'+scope+'的第'+('零一二三四五六七八九十'[version]??version)+'版':
     operationCommand(root,job);
-  return {episodeId:job.episodeId,segmentId:job.segmentId,version,operationId:job.operationId,taskId:job.taskId,
+  return {model:job.model,billing:yingmanBilling(job.model),episodeId:job.episodeId,segmentId:job.segmentId,version,operationId:job.operationId,taskId:job.taskId,
     startedAt:startedAt(job),acceptedAt:job.submittedAt,status:job.status,lastKnown,command,exactCommand:operationCommand(root,job)};
 }

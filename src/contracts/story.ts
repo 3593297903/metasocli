@@ -14,6 +14,9 @@ export const SeedAsset = z.object({
 }).strict();
 export const SeedInputs = z.object({
   assets: z.array(SeedAsset).default([]),
+  yingmanSeconds: z.literal(true).optional(),
+  sourceSegment: z.object({id:z.string().trim().min(1).max(80),ordinal:z.number().int().min(1).max(10000),
+    part:z.string().min(1).max(120).optional()}).strict().optional(),
   ratio: z.enum(['9:16','16:9','1:1','4:3','3:4']).optional(),
   requireAudio: z.boolean().optional(),
 }).strict();
@@ -89,7 +92,8 @@ export const ImportDraft = z.object({
       if (segment.references.length > 9) issue('references', `H3 images ${segment.references.length}, maximum 9`);
       continue;
     }
-    if (segment.duration < 5 || segment.duration > 30) issue('duration', `Seedance duration ${segment.duration}s, expected 5–30s`);
+    const minimum=segment.seedance.yingmanSeconds?4:5;
+    if (segment.duration < minimum || segment.duration > 30) issue('duration', `Seedance duration ${segment.duration}s, expected ${minimum}–30s`);
     const counts = seedCounts(segment);
     for (const role of seedRoles) {
       if (counts[role] > seedLimits[role]) issue('references', `${role} ${counts[role]}, maximum ${seedLimits[role]}`);

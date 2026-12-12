@@ -43,7 +43,7 @@ function findId(items:{id:string}[],re:RegExp,n:number){
   return found.length===1?found[0]:undefined;
 }
 // Both verbs consume this exact grammar. Separate episode clauses are never multiplied together.
-export function parseYingmanScope(story:{episodes:{id:string;segments:{id:string}[]}[]},raw:string){
+export function parseYingmanScope(story:{episodes:{id:string;segments:{id:string;seedance?:{sourceSegment?:{ordinal:number}}}[]}[]},raw:string){
   const groups=new Map<string,Set<string>>();
   function select(ep:string,id:string){
     const ids=groups.get(ep)??new Set<string>();ids.add(id);groups.set(ep,ids);
@@ -65,7 +65,11 @@ export function parseYingmanScope(story:{episodes:{id:string;segments:{id:string
       const match=findId(story.episodes,episodeNumber,n),ep=story.episodes.find(e=>e.id===match?.id);
       if(!ep||!ep.segments.length)return;
       if(!segs){for(const s of ep.segments)select(ep.id,s.id);continue;}
-      for(const sn of segs){const s=findId(ep.segments,segmentNumber,sn);if(!s)return;select(ep.id,s.id);}
+      for(const sn of segs){
+        const matches=ep.segments.filter(s=>(s.seedance?.sourceSegment?.ordinal??Number(segmentNumber.exec(s.id)?.[1]))===sn);
+        if(matches.length!==1)return;
+        select(ep.id,matches[0]!.id);
+      }
     }
   }
   if(!groups.size)return;

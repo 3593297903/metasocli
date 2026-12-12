@@ -28,10 +28,10 @@ import { runVideo } from '../jobs/video-run.js';
 import { YingmanClient } from '../yingman/client.js';
 import { yingmanCredentialStatus } from '../yingman/credentials.js';
 import { collectYingman } from '../yingman/collection.js';
-import { YM } from '../seedance/request.js';
+import { YM, isYingman, yingmanBilling } from '../seedance/request.js';
 import { localYingmanStatus, attachSeedTask, runSeedance } from '../seedance/run.js';
 import { seedChecklist } from '../seedance/checklist.js';
-import { hasSeedPlan, seedOperation } from '../seedance/store.js';
+import { readPlan, hasSeedPlan, seedOperation } from '../seedance/store.js';
 import { listVideoRetries, retryProgress } from '../jobs/video-retry.js';
 import { reconcileRuntime, occupied, inspectRuntime, capacitySnapshot } from '../jobs/coordinator.js';
 import { createImagePlan, loadImageProfile } from '../images/planning.js';
@@ -42,7 +42,7 @@ import { readImageJob } from '../images/store.js';
 import { prepareImages } from '../images/preparation.js';
 import { collectImages, imageSummary, imageBlockerCategory } from '../images/reporting.js';
 
-const VERSION = '0.2.4';
+const VERSION = '0.2.5';
 
 export const HELP = `metasocli ${VERSION} — independent Metaso MiniMax-H3 and Seedance 2.5 CLI
 All story commands require --root <dedicated-story-directory>.
@@ -71,7 +71,7 @@ prompts replace --root <path> --episode <existing-id> --segment <existing-id> --
                 [--expected-sha256 <raw-file-hash>] [--expected-prompt-hash <old-normalized-hash>] [--narration-cues <json>]
   One local text replacement; no generation, credential loading, media scan or shared ledger access.
 assets list     --root <path>
-yingman auth-status [--remote]    Optional read-only account check. Fixed model, platform auto-routing and billing. No price or balance precheck during generation.
+yingman auth-status [--remote] [--model <Yingman model ID>]    Optional read-only account check, platform auto-routing and billing. No price or balance precheck during generation.
 yingman checklist --root <path> --episode <id> [--segments <ordered,ids>]
 yingman collect --root <path> (--episodes <ids>|--selection <json>|--operation <id>|--task <taskId>) [--version N|--all-versions] [--batch <id>] [--wait]
   Original receipts only. One status round by default. Verified playable MP4s go to outputs/<episode>/<segment>-<operation>.mp4 with notes.
@@ -94,7 +94,7 @@ batch retry --root <path> --batch <id> --operation <local-operation-id> --confir
 batch status --root <path> --batch <id>
   batch run/resume/retry: [--capacity-wait-ms <0..300000>] [--capacity-poll-ms <10..60000>] (30000 / 250 defaults)
 batch register --root <path>  Register known existing tasks in the shared installation capacity ledger.
-video run --root <path> (--batch <id>|--selection <json>|--episodes <ordered,ids>) [--provider yingman --model seedance-2.5-special1 | --model <Seedance model ID>] [--confirm] [--verify-av]
+video run --root <path> (--batch <id>|--selection <json>|--episodes <ordered,ids>) [--provider yingman --model <seedance-2.5-max|guan-seedance-2.5> | --model <Seedance model ID>] [--confirm] [--verify-av]
   Yingman submission: --provider yingman --batch <id> --expect-scope <hash> --confirm --submit-only [--continue-submission] [--delivery-root <path>]. Returns after the last receipt.
   Seedance: seedance-2.5-i30-a10-v10-noface-v2-480p or seedance-2.5-i30-a10-v10-noface-v2-720p. Resume one receipt with resume --operation.
   Both Seedance models share one generation slot by default. New plans accept --concurrency 1 or 2.
@@ -148,7 +148,7 @@ function durationNumber(values: Record<string, Value>): number {
   return target;
 }
 const flags: Record<string, { strings?: string[]; booleans?: string[] }> = {
-  'yingman auth-status':{booleans:['remote']}, 'yingman checklist':{strings:['episode','segments']}, 'auth status': {}, 'seedance checklist': {strings:['episode']},
+  'yingman auth-status':{strings:['model'],booleans:['remote']}, 'yingman checklist':{strings:['episode','segments']}, 'auth status': {}, 'seedance checklist': {strings:['episode']},
   'yingman collect':{strings:['episodes','selection','operation','task','batch','version'],booleans:['wait','all-versions']},
   init: { strings: ['name'] }, import: { strings: ['draft', 'file', 'kind', 'episode', 'duration'], booleans: ['replace'] },
   'assets list': {}, 'assets register': { strings: ['id', 'file', 'url', 'provenance', 'expected-sha256'] },
@@ -210,9 +210,11 @@ export async function runCli(args: string[], injected?: VideoWorkflowDependencie
     }
     catch { return fail('CLI_ARGUMENT', 'Invalid command options. Run --help; values and secrets are not echoed.'); }
     if (command === 'yingman auth-status') {
+      const model=v.model??YM;
+      if(!isYingman(model))fail('CLI_ARGUMENT','请选择已支持的萤漫型号。');
       const config=await yingmanCredentialStatus();
-      const account=v.remote?await (await YingmanClient.configured()).account():undefined;
-      return {exitCode:0,data:{...config,model:YM,authenticated:account?true:null,balance:account?.funds,route:'auto',routeLabel:'平台自动选线',liveGenerationVerified:false}};
+      const account=v.remote?await (await YingmanClient.configured()).account(model):undefined;
+      return {exitCode:0,data:{...config,model,billing:yingmanBilling(model),authenticated:account?true:null,balance:account?.funds,route:'auto',routeLabel:'平台自动选线',liveGenerationVerified:false}};
     }
     if (command === 'auth status') return { exitCode: 0, data: { ...(await credentialStatus()), provider: 'Metaso', model: 'MiniMax-H3', liveCheckPerformed: false } };
     if (command === 'images auth-status') {
@@ -284,11 +286,15 @@ export async function runCli(args: string[], injected?: VideoWorkflowDependencie
         confirm:v.confirm===true,verifyAv:v['verify-av']===true,
         options:{...pollOptions(v),...capacityOptions(v),schedulerWaitMs:number(v,'scheduler-wait-ms')}
       };
-      if(v.provider!==undefined && (v.provider!=='yingman'||(v.model!==undefined&&v.model!==YM)) ||
-         v.model===YM&&v.provider!=='yingman')fail('CLI_ARGUMENT','Use --provider yingman with seedance-2.5-special1 only.');
+      if(v.provider!==undefined && (v.provider!=='yingman'||(v.model!==undefined&&!isYingman(v.model))) ||
+         isYingman(v.model)&&v.provider!=='yingman')fail('CLI_ARGUMENT','Use --provider yingman with seedance-2.5-max or guan-seedance-2.5.');
       if(v['submit-only']&&(v.provider!=='yingman'||!v.batch||!v['expect-scope']||!v.confirm)||
         (v['continue-submission']||v['delivery-root'])&&!v['submit-only'])fail('CLI_ARGUMENT','提交即返回需要萤漫批次、范围哈希和确认。');
-      if(v.provider==='yingman')v.model=YM;
+      if(v.provider==='yingman'&&v.model===undefined){
+        const model=input.batch?(await readPlan(root,input.batch)).model:YM;
+        if(!isYingman(model))fail('CLI_ARGUMENT','指定的批次不属于萤漫。');
+        v.model=model;
+      }
       if(command==='video run' && (v.model!==undefined || (input.batch && await hasSeedPlan(root,input.batch)))) {
         if(v['accept-unknown-result']&&!v['retry-of'])fail('CLI_ARGUMENT','An unknown retry must name its original operation.');
         return await runSeedance(root,{...input,model:v.model as string|undefined,runtime:v['runtime-dir'] as string|undefined,...pollOptions(v),...capacityOptions(v),

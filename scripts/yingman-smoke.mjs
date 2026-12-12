@@ -7,7 +7,7 @@ import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import * as fs from 'node:fs/promises';
 import {runCli} from '../dist/cli/main.js';
-import {YM} from '../dist/seedance/request.js';
+import {YM,YM_LEGACY,YM_SECONDS} from '../dist/seedance/request.js';
 import {randomUUID} from 'node:crypto';
 import {seedOperation,prepare,initial,save,receipt,seedPath,batchAttempt,readPlan} from '../dist/seedance/store.js';
 import {YingmanClient} from '../dist/yingman/client.js';
@@ -24,7 +24,7 @@ const ff=process.env.METASOCLI_FFMPEG??'ffmpeg';
 process.env.METASOCLI_YINGMAN_VIDEO_API_KEY=key;
 process.env.METASO_RUNTIME_DIR=join(work,'runtime');
 const clips={};
-for(const [name,duration,sound,shape] of [['5',5,true],['29',29,true],['30',30,true],['silent',5,false],['wide',5,true,'1280x720'],['small',5,true,'360x640']]){
+for(const [name,duration,sound,shape] of [['4',4,true],['5',5,true],['6',6,true],['29',29,true],['30',30,true],['silent',5,false],['wide',5,true,'1280x720'],['small',5,true,'360x640']]){
  const path=join(work,name+'.mp4');
  execFileSync(ff,['-nostdin','-v','error','-f','lavfi','-i','testsrc2=size='+(shape??'720x1280')+':rate=4',
   ...(sound?['-f','lavfi','-i','sine=frequency=220:sample_rate=16000','-c:a','aac']:[]),
@@ -62,11 +62,12 @@ async function receive(req,res){
    assert.equal(req.headers.authorization,'Bearer fixture-image-key');
    const chunks=[];for await(const b of req)chunks.push(b);
    const body=JSON.parse(Buffer.concat(chunks));calls.at(-1).promptHash=hash(body.prompt);
-   return json(res,{data:[{b64_json:png(77).toString('base64')}]});
+   return json(res,{data:[{b64_json:png(c.testColors?80+Number(/完整人物 (\d+)/u.exec(body.prompt)?.[1]??7):77).toString('base64')}]});
  }
  assert.ok(req.headers.authorization==='Bearer '+key);
  if(path.startsWith('/v1/models')||path==='/v1/balance'){
    if(!c.diagnostic)return json(res,{error:'Unavailable'},503);
+   if(path==='/v1/models/'+YM_SECONDS)return json(res,{id:YM_SECONDS,available:true});
    if(path==='/v1/models/'+YM)return json(res,{id:YM,available:true});
    if(path==='/v1/balance')return json(res,{available:'2000',frozen:900});
    return json(res,{},404);
@@ -98,7 +99,10 @@ async function receive(req,res){
     }
    }
    assert.deepEqual(Object.keys(fields),['model','prompt','seconds','size']);
-   assert.equal(fields.model,YM);assert.equal(fields.size,'720x1280');
+   if(c.name==='seconds-D-upgrade')assert.equal(fields.model,YM_LEGACY);
+   else if(c.name.startsWith('seconds-'))assert.ok([YM,YM_SECONDS].includes(fields.model));
+   else assert.equal(fields.model,YM);
+   assert.equal(fields.size,'720x1280');
    const id='fixture_'+(orders.length+1);
    const reply=await c.onPost?.({fields,files,id})??{};
    const http=reply.http??c.http??200;
@@ -112,15 +116,15 @@ async function receive(req,res){
        const job=await seedOperation(root,filename.slice(0,-5));
        if(job?.status!=='submitting'||job.taskId)continue;
        const plan=await readPlan(root,job.planId),item=plan.items.find(i=>i.requestHash===job.requestHash);
-       if(item?.request?.prompt===fields.prompt&&JSON.stringify(item.request.assets.map(a=>a.sha256))===JSON.stringify(files.map(f=>f.sha256)))
+       if(job.model===fields.model&&item?.request?.prompt===fields.prompt&&JSON.stringify(item.request.assets.map(a=>a.sha256))===JSON.stringify(files.map(f=>f.sha256)))
          intents.push({root,episodeId:job.episodeId,segmentId:job.segmentId,operationId:job.operationId,sequence:job.generation?.sequence});
      }
    }
    const intent=intents.length===1?intents[0]:{};
    const captured={scenario:c.name,id,validTaskId,...intent,materials,fields,promptHash:hash(fields.prompt),files,bytes:body.length,http};
    orders.push(captured);
-   Object.assign(call,{http,validTaskId,...intent});
-   if(c.name.startsWith('four-')&&reply.body)call.response=reply.body;
+   Object.assign(call,{model:fields.model,http,validTaskId,...intent});
+   if((c.name.startsWith('four-')||c.name.startsWith('seconds-'))&&reply.body)call.response=reply.body;
    if(c.lost||reply.lost){call.replyLost=true;res.destroy();return;}
    if(c.blockReply)return;
    if(reply.retryAfter)res.setHeader('Retry-After',reply.retryAfter);
@@ -135,7 +139,7 @@ async function receive(req,res){
  const [,id,content]=/^\/v1\/videos\/(\w+)(\/content)?$/u.exec(path)??[];
  const order=orders.find(o=>o.validTaskId===id)??(c.history?.id===id?c.history:undefined);
  if(!order)return json(res,{error:{message:'Unknown task'}},404);
- Object.assign(call,{taskId:id,operationId:order.operationId,episodeId:order.episodeId,segmentId:order.segmentId});
+ Object.assign(call,{model:order.fields.model,taskId:id,operationId:order.operationId,episodeId:order.episodeId,segmentId:order.segmentId});
  if(content){
    if(c.redirect){res.writeHead(302,{location:'https://cdn.example.com/cdn?privateToken=123'});res.end();return;}
    if(c.expired)return json(res,{},403);
@@ -190,12 +194,13 @@ async function fixture(n=0,duration=5,extra=false,suffix='',parent=work){
    assets.push({role,mime,path,sha256:hash(data),url:'https://unused.example.com/never-fetch'});
  }
  for(let i=1;i<=n;i++)await add('reference_image','image/png',png(i),'png');
- if(extra)for(let i=1;i<=10;i++){
+ const pairs=extra===true?10:Number(extra);
+ for(let i=1;i<=pairs;i++){
    const a=Buffer.from(audio);a[a.length-2]=i;await add('reference_audio','audio/wav',a,'wav');
    await add('reference_video','video/mp4',Buffer.concat([clips[5],Buffer.from([0,0,0,9,102,114,101,101,i])]),'mp4');
  }
  const header=n?'图序：'+Array.from({length:n},(_,i)=>'参考图'+(i+1)).join('、')+'\r\n':'';
- const prompt=header+c.name+'\n甲：“请打开参考图1。”\r\n乙：请打开参考图1。\n'+(extra?'@音频10\n'+'动作'.repeat(4000):'');
+ const prompt=header+c.name+'\n甲：“请打开参考图1。”\r\n乙：请打开参考图1。\n'+(extra?'@音频'+pairs+'\n'+'动作'.repeat(4000):'');
  const source=join(root,'script.txt');
  await fs.writeFile(source,prompt+'第二段');
  await importStory(root,{source,episodeId:'ep-16',kind:'video-prompts',segments:[
@@ -284,11 +289,12 @@ async function crashAt(module,point){
  return {NODE_OPTIONS:'--import='+pathToFileURL(preload).href+' --import='+pathToFileURL(hook).href};
 }
 try{
- for(const [n,t] of [[0,5],[1,5],[2,30],[7,28.1],[30,30]])await test('files'+n,1,async()=>{
-   const f=await fixture(n,t,n===30);
+ for(const [n,t] of [[0,5],[1,5],[2,30],[7,28.1],[20,30]])await test('files'+n,1,async()=>{
+   const f=await fixture(n,t,n===20?5:0);
    const before=calls.length;
    const checklist=await cli(['yingman','checklist','--root',f.root,'--episode','ep-16','--segments','s01']);
    assert.equal(checklist.segments[0].status,'ready');
+   assert.deepEqual(checklist.segments[0].eligibleModels,['seedance-2.5-max','guan-seedance-2.5']);
    const preview=await run(f);assert.equal(row(preview).request.targetDuration,t);
    assert.equal(preview.route,'auto');
    assert.equal(calls.length,before);
@@ -383,6 +389,9 @@ try{
    assert.equal(status.authenticated,true);assert.equal(status.liveGenerationVerified,false);
    assert.deepEqual(status.balance,{available:2000,frozen:900});
    assert.deepEqual(calls.slice(before).map(x=>x.path),['/v1/models/'+YM,'/v1/balance']);
+   const diagnostic=await cli(['yingman','auth-status','--remote','--model',YM_SECONDS]);
+   assert.equal(diagnostic.authenticated,true);assert.equal(diagnostic.model,YM_SECONDS);
+   assert.deepEqual(calls.slice(before+2).map(x=>x.path),['/v1/models/'+YM_SECONDS,'/v1/balance']);
  });
  // Write historical fixtures in the temporary story only. The running CLI has
  // no option for creating these old plans or bypassing authorization.
@@ -391,14 +400,15 @@ try{
    await test('old-'+mode,unsent?1:0,async()=>{
      const f=await fixture();
      const view=await run(f),auto=await readPlan(f.root,view.batchId);
-     const {batchId,scopeHash,...body}=auto;
+     const original=await prepare(f.root,YM_LEGACY,1,{selection:JSON.parse(await fs.readFile(f.path,'utf8'))});
+     const {batchId,scopeHash,...body}=original;
      body.route='圆-BD';
      const old={...body,batchId:randomUUID(),scopeHash:canonicalSha256(body)};
      assert.notEqual(old.scopeHash,auto.scopeHash);
      const put=async(path,v)=>fs.writeFile(await seedPath(f.root,path),JSON.stringify(v));
      await put('plans/'+old.batchId+'.json',old);await put('scopes/'+old.scopeHash+'.json',old.batchId);
      const item=old.items[0],job=initial(old,item);
-     const args=[...flags(f),'--batch',old.batchId,'--expect-scope',old.scopeHash,'--confirm'];
+     const args=[...flags(f).map(x=>x===YM?YM_LEGACY:x),'--batch',old.batchId,'--expect-scope',old.scopeHash,'--confirm'];
      c.details={oldBatch:old.batchId,oldScope:old.scopeHash,newBatch:auto.batchId,newScope:auto.scopeHash,requestHash:item.requestHash};
      if(mode!=='preview'){
        job.credentialRef=new YingmanClient(key).credentialRef;job.quotedPrice=470;
@@ -413,7 +423,8 @@ try{
        const newJob=done(await child([...flags(f),'--selection',f.path,'--confirm']));
        c.details.newOperation=newJob.operationId;
        assert.notEqual(job.operationId,newJob.operationId);
-       assert.equal(newJob.requestHash,item.requestHash);
+       assert.equal(newJob.model,'seedance-2.5-max');
+       assert.notEqual(newJob.requestHash,item.requestHash);
        const result=await cli(args);
        assert.equal(issue(result),'YINGMAN_LEGACY_SCOPE');assert.ok(!row(result).taskId&&!row(result).output);
        assert.notEqual(row(result).operationId,newJob.operationId);
@@ -427,7 +438,7 @@ try{
        assert.equal(calls.length,before);
      }else{
        const id='legacy_'+mode;
-       c.history={id,materials:{},fields:{model:YM,prompt:f.prompt,size:'720x1280',seconds:'5'}};
+       c.history={id,materials:{},fields:{model:YM_LEGACY,prompt:f.prompt,size:'720x1280',seconds:'5'}};
        await receipt(f.root,job,id,{status:'running',rawStatus:'in_progress'});
        if(mode==='downloaded')done(await resume(f,job.operationId));
        const count=calls.length;
@@ -988,6 +999,7 @@ try{
  const frozen=(f,plan)=>[...flags(f),'--batch',plan.batchId,'--expect-scope',plan.scopeHash,'--confirm','--submit-only'];
  const retry=(f,plan,parent,unknown=false)=>child([...frozen(f,plan),'--retry-of',parent,...(unknown?['--accept-unknown-result']:[])]);
  const fourCases={test,fixture,choose,episode,say,child,cli,flags,frozen,retry,more,attempts,calls,orders,advanced,row,done,finishTask,crashAt,clips,hash,work,get c(){return c;}};
+ await (await import('./yingman-seconds-cases.mjs')).default(fourCases);
  await (await import('./yingman-ownership-cases.mjs')).default(fourCases);
  await (await import('./yingman-continuation-cases.mjs')).default(fourCases);
  await (await import('./yingman-pause-cases.mjs')).default(fourCases);

@@ -6,10 +6,11 @@ import { inspectVideo } from '../jobs/video.js';
 import { projectPath } from '../storage/paths.js';
 import { fail, publicError } from '../core/errors.js';
 import { TaskId } from '../contracts/task.js';
+import { seedCounts } from '../contracts/story.js';
 import { canonicalSha256, sha256Hex } from '../storage/canonical.js';
 import { publicHttps, type Fetch } from '../metaso/transport.js';
 import { SeedClient, ApiError, diagnostic, rejectedAsset } from '../seedance/client.js';
-import { YM, extension, verifiedFiles, type Model, type Request } from '../seedance/request.js';
+import { YM, YM_LEGACY, isYingman, maxReferenceIssue, minimumSeconds, extension, verifiedFiles, type YingmanModel, type Model, type Request } from '../seedance/request.js';
 import { markGenerating, type Entry, type State } from '../seedance/store.js';
 import { loadYingmanApiKey } from './credentials.js';
 
@@ -19,9 +20,13 @@ const size='720x1280';
 const uploadFields={reference_image:'input_reference',reference_audio:'input_audio',reference_video:'input_video',first_frame:'first_frame',last_frame:'last_frame'};
 
 export function multipart(r:Request,files:Blob[]) {
-  if(r.model!==YM||r.ratio!=='9:16'||files.length!==r.assets.length)fail('YINGMAN_REQUEST','萤漫请求不匹配。');
+  if(!isYingman(r.model)||r.ratio!=='9:16'||files.length!==r.assets.length)fail('YINGMAN_REQUEST','萤漫请求不匹配。');
+  if(r.model===YM){
+    const issue=maxReferenceIssue(seedCounts({references:[],seedance:{assets:r.assets}}));
+    if(issue)fail('SEED_ASSETS',issue);
+  }
   const boundary='metasocli-'+randomUUID(), parts:(string|Blob)[]=[];
-  for(const [name,value] of Object.entries({model:YM,prompt:r.prompt,seconds:r.duration,size}))
+  for(const [name,value] of Object.entries({model:r.model,prompt:r.prompt,seconds:r.duration,size}))
     parts.push('--'+boundary+'\r\nContent-Disposition: form-data; name="'+name+'"\r\n\r\n',String(value),'\r\n');
   r.assets.forEach((a,i)=>{
     if(!a.role.startsWith('reference_'))fail('YINGMAN_SEMANTICS','不支持强制首尾帧。');
@@ -64,7 +69,7 @@ export async function checkedMultipart(root:string,r:Request,files:Blob[]){
 
 const money=z.union([z.number(),z.string().regex(/^\d+(\.\d+)?$/)]).transform(Number).pipe(z.number().nonnegative());
 const balance=z.object({available:money,frozen:money});
-const modelInfo=z.object({id:z.literal(YM),available:z.boolean().optional()});
+const modelInfo=z.object({id:z.string(),available:z.boolean().optional()});
 const response=z.object({id:TaskId,model:z.string().optional(),status:z.string().optional(),
   prompt:z.string().optional(),seconds:z.coerce.number().optional(),size:z.string().optional(),error:z.unknown().optional()}).passthrough();
 type Observation=z.infer<typeof response>;
@@ -77,8 +82,9 @@ type Check=NonNullable<State['materialCheck']>;
 const positive=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>0;
 // Nearest integer millisecond, positive half ties round up.
 export const durationMs=(seconds:number)=>Math.round(seconds*1000);
+const samePrompt=(a:string,b:string)=>a.replaceAll('\r\n','\n')===b.replaceAll('\r\n','\n');
 function requestConflict(data:Observation,r:Request,checkPrompt=true){
-  return (checkPrompt&&data.prompt!==undefined&&data.prompt!==r.prompt)||(data.seconds!==undefined&&data.seconds!==r.duration)||
+  return (checkPrompt&&data.prompt!==undefined&&!samePrompt(data.prompt,r.prompt))||(data.seconds!==undefined&&data.seconds!==r.duration)||
     (data.size!==undefined&&data.size!==size);
 }
 const format=(mime:string)=>['image/png','image/jpeg','image/webp','audio/mpeg','audio/wav','video/mp4'].includes(mime)?
@@ -143,17 +149,17 @@ export function checkMaterials(data:Record<string,unknown>,r:Request,bindings:En
 export class YingmanClient extends SeedClient {
   override readonly credentialRef=sha256Hex('yingman-video:'+this.key);
   static override async configured(){return new YingmanClient(await loadYingmanApiKey());}
-  async account(){
-    try{return await this.readAccount();}
+  async account(model:YingmanModel=YM){
+    try{return await this.readAccount(model);}
     catch(e){
       if(e instanceof ApiError)fail('YINGMAN_ACCOUNT_HTTP',e.message);
       throw e;
     }
   }
-  private async readAccount(){
-    const model=modelInfo.safeParse(await this.json(api+'models/'+YM,{method:'GET'}));
+  private async readAccount(requested:YingmanModel){
+    const model=modelInfo.safeParse(await this.json(api+'models/'+requested,{method:'GET'}));
     const funds=balance.safeParse(await this.json(api+'balance',{method:'GET'}));
-    if(!model.success||model.data.available===false||!funds.success)
+    if(!model.success||model.data.id!==requested||model.data.available===false||!funds.success)
       fail('YINGMAN_ACCOUNT','型号不可用或余额结构无法核实。');
     return {model:model.data,funds:funds.data};
   }
@@ -162,9 +168,9 @@ export class YingmanClient extends SeedClient {
   #authorized?:{root:string;identity:string;request:Request;body:Blob;type:string};
   private identity(job:State,r:Request){
     const {projectId,episodeId,segmentId,operationId,planId,planHash,credentialRef,requestHash}=job;
-    if(job.provider!=='yingman'||job.route!=='auto'||job.model!==YM||r.model!==YM||
+    if(job.provider!=='yingman'||job.route!=='auto'||!isYingman(r.model)||r.model===YM_LEGACY||job.model!==r.model||
        credentialRef!==this.credentialRef||job.inputHash!==requestHash||
-       r.ratio!=='9:16'||!(r.targetDuration>=5&&r.targetDuration<=30)||Math.ceil(r.targetDuration)!==r.duration||
+       r.ratio!=='9:16'||!(r.targetDuration>=minimumSeconds(r.model)&&r.targetDuration<=30)||Math.ceil(r.targetDuration)!==r.duration||
        canonicalSha256({projectId,episodeId,segmentId,request:r})!==requestHash)
       fail('YINGMAN_AUTHORIZATION','萤漫操作、账号、型号或冻结请求不匹配，未发送。');
     return canonicalSha256({operationId,planId,planHash,credentialRef,requestHash,retryOf:job.retryOf});
@@ -181,21 +187,21 @@ export class YingmanClient extends SeedClient {
   override async create(model:Model,payload:{body:Blob|string;type:string},job?:State){
     const grant=this.#authorized;
     this.#authorized=undefined;
-    if(!grant||!job||job.status!=='prepared'||job.taskId||model!==YM||
+    if(!grant||!job||job.status!=='prepared'||job.taskId||!isYingman(model)||model!==grant.request.model||
        payload.body!==grant.body||payload.type!==grant.type||grant.identity!==this.identity(job,grant.request))
       fail('YINGMAN_AUTHORIZATION','本次操作缺少匹配的一次性授权，未发送。');
     const request=grant.request;
     await markGenerating(grant.root,job);
     const raw=await this.json(api+'videos',
       {method:'POST',body:payload.body,headers:{'Content-Type':payload.type}},true);
-    const d=z.object({id:TaskId,model:z.literal(YM).optional(),prompt:z.unknown().optional(),error:z.unknown().optional(),status:z.unknown().optional(),
+    const d=z.object({id:TaskId,model:z.literal(model).optional(),prompt:z.unknown().optional(),error:z.unknown().optional(),status:z.unknown().optional(),
       accepted:z.boolean().optional(),success:z.boolean().optional(),created:z.boolean().optional(),task_id:TaskId.optional(),video_id:TaskId.optional()}).safeParse(raw);
     if(!d.success||d.data.id===this.key||d.data.error!=null||d.data.accepted===false||d.data.success===false||d.data.created===false||
        d.data.status==='rejected'||d.data.status==='error'||(d.data.task_id&&d.data.task_id!==d.data.id)||(d.data.video_id&&d.data.video_id!==d.data.id))
       fail('SEED_CONTRACT','创建回执缺失或冲突。');
     const echoedPrompt=d.data.prompt;
     const hasPromptText=typeof echoedPrompt==='string'&&/\S/u.test(echoedPrompt);
-    if(hasPromptText&&echoedPrompt.replaceAll('\r\n','\n')!==request.prompt.replaceAll('\r\n','\n'))
+    if(hasPromptText&&!samePrompt(echoedPrompt,request.prompt))
       fail('YINGMAN_CREATE_PROMPT_MISMATCH','创建回执中的提示词与本段实发内容不符，任务号归属待核对。');
     const echo=response.safeParse(raw);
     if(!echo.success||requestConflict(echo.data,request,!hasPromptText))job.echoConflict=true;
@@ -207,6 +213,8 @@ export class YingmanClient extends SeedClient {
     const d=result.data;
     if(d.id!==id||d.model!==model||!d.status||!['queued','in_progress','completed','failed'].includes(d.status))
       fail('SEED_CONTRACT','萤漫任务号、型号或状态未核实。');
+    if(r&&d.prompt&&/\S/u.test(d.prompt)&&!samePrompt(d.prompt,r.prompt))
+      fail('SEED_CONTRACT','查询回执中的提示词与本段实发内容不符，未取片。');
     const mismatch=!!(r&&requestConflict(d,r));
     const check=r&&job&&d.status==='completed'?checkMaterials(d,r,bindings,job.uploads):undefined;
     if(attach&&(!r||check?.result==='conflict'||mismatch||d.prompt!==r.prompt||d.seconds!==r.duration||d.size!==size))

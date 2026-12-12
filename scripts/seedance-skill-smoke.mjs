@@ -23,7 +23,7 @@ const helper = join(root, 'scripts', 'seedance-skill.mjs');
 const report = {codex: execFileSync(codex, ['--version'], {encoding:'utf8', windowsHide:true}).trim(), discovery:[], prompts:[], guard:[]};
 let responses = [];
 let creates = 0, sample;
-const videoCalls=[],originals=new Map();
+const videoCalls=[],originals=new Map(),models=new Map();
 const server = createServer(async (req,res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -33,11 +33,16 @@ const server = createServer(async (req,res) => {
     if(sample){
       assert.equal(req.headers.authorization,'Bearer fixture-skill-only');
       const id=req.method==='POST'?'installed_story_'+creates:req.url.split('/')[3];
-      if(req.method==='POST')originals.set(id,Buffer.concat([sample,Buffer.from([0,0,0,9,102,114,101,101,creates])]));
+      if(req.method==='POST'){
+        const form=await new Response(Buffer.concat(chunks),{headers:{'content-type':req.headers['content-type']}}).formData();
+        models.set(id,form.get('model'));
+        originals.set(id,Buffer.concat([sample,Buffer.from([0,0,0,9,102,114,101,101,creates])]));
+      }
+      videoCalls.at(-1).model=models.get(id);
       assert.ok(originals.has(id));
       if(req.url.endsWith('/content')){res.setHeader('content-type','video/mp4');res.end(originals.get(id));return;}
       res.setHeader('content-type','application/json');
-      res.end(JSON.stringify({id,model:'seedance-2.5-special1',status:req.method==='POST'?'queued':'completed'}));return;
+      res.end(JSON.stringify({id,model:models.get(id),status:req.method==='POST'?'queued':'completed'}));return;
     }
   }
   if (req.method === 'POST' && req.url === '/v1/responses') {
@@ -59,7 +64,7 @@ const config = [
   '[analytics]', 'enabled=false', '[feedback]', 'enabled=false',
   ...[root,story].flatMap(cwd => ['[projects.'+JSON.stringify(cwd)+']', 'trust_level="trusted"']),
 ];
-// Replay only the three path-based settings into the mock-model profile.
+// Replay only the path-based settings into the mock-model profile.
 // First verify what the actual installed Codex configuration resolves to.
 const installed=await withSkillService(root,process.env,api=>api.list([root,story]));
 for(const row of installed){
@@ -107,6 +112,7 @@ try {
       const ui=yaml(await readFile(join(dir,'agents','openai.yaml'),'utf8'));
       const display=seedanceEntries[id].trigger.slice(1);
       assert.equal(ui.policy.allow_implicit_invocation,id==='ym2');assert.equal(ui.interface.display_name,display);
+      if(['ym2','ym2s'].includes(id))assert.equal(ui.interface.default_prompt,seedanceEntries[id].trigger);
       const wrapper=await readFile(path,'utf8');
       const link=wrapper.match(/\]\(<(.+?)>\)/u);
       const canonical=resolve(dir,link[1]);
@@ -133,7 +139,7 @@ try {
       ['$yiciyuang2.5cli 按这份剧本准备第1到3集',2], ['$yiciyuang2.5cl 生成第2集',2],
       ['$yiciyuang2.5cli',2],
       ['$yingman2.5sd 准备第16集',3], ['$ym2.5sd720p9:16 生成第16集第1段',4],
-      ['$ym2.5sd720p9:160 生成第16集第1段',4],
+      ['$ym2.5sd720p9:160 生成第16集第1段',4], ['$ym2.5sd720p9:16:s 生成第17集第5段',5],
     ]) {
       if(index>=ids.length)continue;
       responses=[];
@@ -143,8 +149,27 @@ try {
       const matchedPaths=responses.flatMap(payload=>payload.match(/<path>[^<]*ycy[^<]*<\/path>|\[[^\]]+\]\(<[^>]*ycy[^>]*>\)/gu)??[]);
       const snippets=responses.flatMap(s=>s.split('\n').filter(t=>/ycy/i.test(t)).map(t=>t.slice(0,170)).slice(-12));
       const sources=row.skills.filter(s=>ids.includes(s.name)).map(s=>[s.name,s.scope]);
-      assert.deepEqual(got,index===-1?[]:[ids[index]],'Wrong loaded Skill for '+message+' at '+cwd+'; links='+JSON.stringify(matchedPaths)+' snippets='+JSON.stringify(snippets)+' sources='+JSON.stringify(sources));
-      report.prompts.push({cwd:cwd===root?'repo':'independent-story',message,loaded:got,...(index===2?{fullBodyInModelInput:true}:{})});
+      let selectedModel;
+      if(index===5||message.startsWith('$ym2.5sd720p9:16 ')){
+        assert.equal(got.length,1);assert.ok(['ym2','ym2s'].includes(got[0]));
+        selectedModel=(await skillDecision({entry:got[0],message,intent:'select'})).model;
+        assert.equal(selectedModel,seedanceEntries[ids[index]].model);
+      }else assert.deepEqual(got,index===-1?[]:[ids[index]],'Wrong loaded Skill for '+message+' at '+cwd+'; links='+JSON.stringify(matchedPaths)+' snippets='+JSON.stringify(snippets)+' sources='+JSON.stringify(sources));
+      report.prompts.push({cwd:cwd===root?'repo':'independent-story',message,loaded:got,selectedModel,...(index===2?{fullBodyInModelInput:true}:{})});
+    }
+    responses=[];
+    for(const id of ['ym2','ym2s'].filter(id=>ids.includes(id))){
+      responses=[];
+      const message='只选型号',entry=row.skills.find(s=>s.enabled&&s.name===id);
+      await withSkillService(cwd,env,async api=>{
+        await api.startSelectedSkillTurn(id,entry.path,message);
+        for(let i=0;i<150&&!responses.length;i++)await delay(100);
+        const loaded=ids.filter((_,i)=>responses.some(payload=>payload.includes(bodies[i])));
+        assert.deepEqual(loaded,[id]);
+        const result=await skillDecision({entry:id,message,intent:'select',selectedInUI:true});
+        assert.equal(result.model,seedanceEntries[id].model);
+        report.prompts.push({cwd:cwd===root?'repo':'independent-story',inputType:'skill',message,loaded,selectedModel:result.model});
+      });
     }
     responses=[];
     const id='yiciyuang2';
@@ -187,6 +212,11 @@ try {
     ['$ycy480sd2.5 只看状态','status','no_submission'], ['$ycy720sd2.5 生成第2集','generate','no_submission'],
     ['$yingman2.5sd','select','prepare_story','yingman2'],
     ['$ym2.5sd720p9:16','generate','model_selected','ym2'],
+    ['$ym2.5sd720p9:16:s','select','model_selected','ym2s'],
+    ['$ym2.5sd720p9:16:s','select','model_selected','ym2'],
+    ['$ym2.5sd720p9:16:s 生成第2集','generate','no_submission','ym2',true],
+    ['$ym2.5sd720p9:16:S 生成第2集','generate','no_submission','ym2'],
+    ['$ym2.5sd720p9:16:s2 生成第2集','generate','no_submission','ym2s'],
     ['$ym2.5sd720p9:160 生成第2集','generate','no_submission','ym2',true],
     ['$ym2.5sd720p9：16 生成第2集','generate','no_submission','ym2',true],
     ['$ym2.5sd720p9:16 不生成第2集','generate','no_submission','ym2',true],
@@ -229,8 +259,8 @@ try {
     const ff=process.env.METASOCLI_FFMPEG??'ffmpeg',file=join(scratch,'installed-sample.mp4');
     execFileSync(ff,['-nostdin','-v','error','-f','lavfi','-i','color=s=720x1280:r=2:d=5','-c:v','libx264','-threads','2',file],{windowsHide:true});
     sample=await readFile(file);
-    const send=async(entry,message,intent)=>{
-      const path=join(scratch,'current-turn.json');await writeFile(path,JSON.stringify({root:story,entry,message,intent}));
+    const send=async(entry,message,intent,extra={})=>{
+      const path=join(scratch,'current-turn.json');await writeFile(path,JSON.stringify({root:story,entry,message,intent,...extra}));
       return checked([installedHelper,path]);
     };
     const selected=await send('yingman2','$yingman2.5sd 按这些原文准备故事','prepare');
@@ -247,8 +277,13 @@ try {
       await writeFile(draft,JSON.stringify({episodeId:'ep-1',source,kind:'video-prompts',segments:[
         {id:'s01',start:0,end:text.length,duration:5,seedance:{assets:[]}}]}));
       await checked([cli,'import','--root',story,'--draft',draft,'--replace']);
-      tasks.push((await send('ym2','生成第一集第一段视频','generate')).segments[0].taskId);
+      const pick=await send('ym2s','$ym2.5sd720p9:16:s','select');
+      assert.equal(pick.message,'已选 720p 竖屏按秒');
+      const batch=name==='B'?await send('ym2','生成第一集第一段视频','generate',{prior:pick.prior}):
+        await send('ym2','$ym2.5sd720p9:16:s 生成第一集第一段视频','generate');
+      tasks.push(batch.segments[0].taskId);
     }
+    assert.deepEqual([...models.values()],['seedance-2.5-max','guan-seedance-2.5','guan-seedance-2.5']);
     const before=creates;
     const latest=await send('ym2','取回第一集第一段视频','collect');
     assert.equal(latest.segments[0].taskId,tasks[2]);assert.equal(latest.reminders[0].taskId,tasks[1]);
@@ -272,7 +307,8 @@ try {
   assert.match(conflict.err,/Existing entry differs/u);
   assert.equal(await readFile(join(foreign,'SKILL.md'),'utf8'),ownerText);
   report.ownership={foreignEntryPreserved:true};
-  const file=process.argv[2] ? resolve(process.argv[2]) : join(scratch,'report.json');
+  const destination=process.argv.slice(2).find(x=>!x.startsWith('--'));
+  const file=destination?resolve(destination):join(scratch,'report.json');
   await writeFile(file,JSON.stringify({...report,videoCreates:creates},null,2)+'\n');
   console.log(JSON.stringify({file,discovery:report.discovery.length,prompts:report.prompts.length,guard:report.guard.length,videoCreates:creates}));
 } finally {

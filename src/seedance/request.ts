@@ -9,9 +9,15 @@ import { sha256Hex } from '../storage/canonical.js';
 import { fail, isCode } from '../core/errors.js';
 import { publicHttps } from '../metaso/transport.js';
 
-export const YM = 'seedance-2.5-special1';
+export const YM = 'seedance-2.5-max';
+export const YM_LEGACY = 'seedance-2.5-special1';
+export const YM_SECONDS = 'guan-seedance-2.5';
+export type YingmanModel = typeof YM | typeof YM_SECONDS | typeof YM_LEGACY;
+export const isYingman = (model:unknown):model is YingmanModel => model===YM || model===YM_SECONDS || model===YM_LEGACY;
+export const yingmanBilling = (model:Model) => model===YM_SECONDS?'per_second':'per_request';
+export const minimumSeconds = (model:Model) => model===YM_SECONDS?4:5;
 export const Model = z.enum([
-  YM,
+  YM, YM_SECONDS, YM_LEGACY,
   'seedance-2.5-i30-a10-v10-noface-v2-480p',
   'seedance-2.5-i30-a10-v10-noface-v2-720p',
   // Frozen plans and receipts keep the provider model used for their original submission.
@@ -20,12 +26,23 @@ export const Model = z.enum([
 ]);
 export type Model = z.infer<typeof Model>;
 export const resolution = (model: Model) => model.endsWith('-480p') ? '480p' : '720p';
-export const Request = z.object({
-  model: Model, sourcePrompt: z.string(), sourceHash: z.string(), prompt: z.string().min(1), promptHash: z.string(),
-  duration: z.number().int().min(5).max(30), targetDuration: z.number().positive(),
+const PreparedInputs = z.object({
+  sourcePrompt: z.string(), sourceHash: z.string(), prompt: z.string().min(1), promptHash: z.string(),
+  duration: z.number().int().min(4).max(30), targetDuration: z.number().positive(),
   ratio: z.enum(['16:9','9:16','4:3','3:4','1:1']), requireAudio: z.boolean(), assets:z.array(SeedAsset),
 }).strict();
+export const Request = PreparedInputs.extend({model:Model}).refine(r=>r.duration>=minimumSeconds(r.model)&&
+  (!isYingman(r.model)||r.targetDuration>=minimumSeconds(r.model)&&Math.ceil(r.targetDuration)===r.duration));
 export type Request = z.infer<typeof Request>;
+// The story and historical receipts keep the wider reference limits.
+const maxReferences = [
+  ['reference_image',20,'参考图'],['reference_audio',5,'参考音频'],['reference_video',5,'参考视频']
+] as const;
+export function maxReferenceIssue(counts:ReturnType<typeof seedCounts>) {
+  const over=maxReferences.filter(([role,limit])=>counts[role]>limit)
+    .map(([role,limit,label])=>label+' ('+role+') '+counts[role]+'，上限 '+limit);
+  return over.length ? YM+' '+over.join('。')+'。未删减素材，未自动切换按秒。' : undefined;
+}
 type Asset = z.infer<typeof SeedAsset>;
 type Binding = {role:SeedRole; assetId?:string; asset?:Asset; problem?:string};
 export const field = {reference_image:'referenceImages',reference_audio:'referenceAudios',reference_video:'referenceVideos',first_frame:'first_frame_image',last_frame:'last_frame_image'};
@@ -51,8 +68,13 @@ export function orderedBindings(story:Story, segment:StorySegment):Binding[] {
   return bindings;
 }
 
-const PreparedInputs = Request.omit({model:true});
-export function prepareInputs(story:Story, s:StorySegment, ym=false) {
+export function prepareInputs(story:Story, s:StorySegment, ym?:YingmanModel) {
+  const target=s.targetDurationSeconds??s.duration;
+  const minimum=ym?minimumSeconds(ym):5;
+  if(ym&&(target<minimum||target>30||Math.ceil(target)!==s.duration))
+    fail('YINGMAN_SECONDS',s.id+' 原目标 '+target+' 秒，必须为 '+minimum+'–30 秒并向上取整。');
+  if(!ym&&(s.duration<5||s.seedance?.yingmanSeconds&&target<5))
+    fail('SEED_SECONDS',s.id+' 原目标 '+target+' 秒，创艺坊要求 5–30 秒。');
   const assets:Asset[] = [];
   const labels = new Map<string,string>();
   let imageOrdinal=0;
@@ -65,6 +87,8 @@ export function prepareInputs(story:Story, s:StorySegment, ym=false) {
     if(binding.assetId) labels.set(binding.assetId,binding.role==='first_frame'?'首帧图片':binding.role==='reference_audio'?(ym?'@音频1':'参考音频1'):'@图'+imageOrdinal);
   }
   const counts=seedCounts(s);
+  const issue=ym===YM?maxReferenceIssue(counts):undefined;
+  if(issue)fail('SEED_ASSETS',s.id+': '+issue);
   for(const role of seedRoles) {
     if(counts[role]>seedLimits[role])fail('SEED_ASSETS',s.id+': '+role+' '+counts[role]+', maximum '+seedLimits[role]);
   }
@@ -87,8 +111,6 @@ export function prepareInputs(story:Story, s:StorySegment, ym=false) {
     .replace(/^(\s*(?:素材绑定|图片绑定|参考图序|图序)[：:][ \t]*)((?:参考图[1-9]\d*[ \t、,，]*)+)$/gmu,
       (_line,header:string,list:string)=>header+list.replace(/参考图(\d+)/gu,'@图$1'));
   if(ym) {
-    const target=s.targetDurationSeconds??s.duration;
-    if(target<5||target>30||Math.ceil(target)!==s.duration)fail('YINGMAN_SECONDS',s.id+' 原目标 '+target+' 秒，必须为 5–30 秒并向上取整。');
     if((s.seedance?.ratio??s.parameters.ratio)!=='9:16')fail('YINGMAN_RATIO',s.id+' 仅支持 9:16，未修改原构图。');
     if(counts.first_frame||counts.last_frame||/@(?:参考)?(?:视频|video)\s*\d+|(?:严格|强制|必须).{0,6}(?:首帧|尾帧)/iu.test(prompt))
       fail('YINGMAN_SEMANTICS','平台未确认视频编号或强制首尾帧语义。');
@@ -113,7 +135,7 @@ export function prepareInputs(story:Story, s:StorySegment, ym=false) {
     requireAudio:s.seedance?.requireAudio??assets.some(a=>a.role==='reference_audio'),assets});
 }
 export function planRequest(story:Story, s:StorySegment, model:Model):Request {
-  return {model,...prepareInputs(story,s,model===YM)};
+  return {model,...prepareInputs(story,s,isYingman(model)?model:undefined)};
 }
 
 /** File-backed blobs check changes again while fetch streams them. Hash the same snapshot before creating an order. */

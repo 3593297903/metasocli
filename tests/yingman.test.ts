@@ -1,5 +1,5 @@
 import { expect,it,vi } from 'vitest';
-import { YM,planRequest } from '../src/seedance/request.js';
+import { YM,YM_LEGACY,YM_SECONDS,planRequest,type YingmanModel } from '../src/seedance/request.js';
 import { canonicalSha256,sha256Hex } from '../src/storage/canonical.js';
 import { YingmanClient,multipart } from '../src/yingman/client.js';
 import { loadYingmanApiKey } from '../src/yingman/credentials.js';
@@ -85,9 +85,62 @@ it('requires a precise operation when old receipts could have appeared in a diff
   jobs[0]!.submittedAt='2026-12-03T00:01:00.000Z';
   expect(versionOrder(jobs).slots[1]).toEqual(['old1','old2']);
 });
-function render(prompt='测试',{assets=[],ratio='9:16',seconds=5,refs=[],registered=[],narration=undefined}:any={}){
-  return planRequest({assets:registered} as any,{id:'s01',duration:Math.ceil(seconds),targetDurationSeconds:seconds,parameters:{ratio},prompt,promptHash:sha256Hex(prompt),references:refs,narration,seedance:{assets}} as any,YM);
+function render(prompt='测试',{assets=[],ratio='9:16',seconds=5,refs=[],registered=[],narration=undefined}:any={},model:YingmanModel=YM){
+  return planRequest({assets:registered} as any,{id:'s01',duration:Math.ceil(seconds),targetDurationSeconds:seconds,parameters:{ratio},prompt,promptHash:sha256Hex(prompt),references:refs,narration,seedance:{assets}} as any,model);
 }
+it.each([[4,4],[4.9,5],[5.6,6],[29.9,30],[30,30]])('checks seconds before rounding %s to %s',(seconds,duration)=>{
+  expect(render('原稿',{seconds},YM_SECONDS)).toMatchObject({model:YM_SECONDS,targetDuration:seconds,duration});
+  if(seconds<5)expect(()=>render('原稿',{seconds},YM)).toThrow(/5–30/u);
+});
+it('maps the default and explicit per-request entry to Max only',async()=>{
+  expect(YM).toBe('seedance-2.5-max');
+  expect((await skillDecision({entry:'ym2',message:trigger,intent:'select'})).model).toBe('seedance-2.5-max');
+  expect((await skillDecision({entry:'ym2',message:trigger+':s',intent:'select'})).model).toBe('guan-seedance-2.5');
+});
+it.each([['reference_image',20,30],['reference_audio',5,10],['reference_video',5,10]] as const)(
+  'checks Max %s only and keeps full per-second and historical requests', (role,limit,original)=>{
+    function sample(count:number,model:YingmanModel){
+      const assets=Array.from({length:count},(_,i)=>asset(role,i));
+      return render(role==='reference_image'?assets.map((_,i)=>'@图'+(i+1)).join(' '):'测试',{assets},model);
+    }
+    expect(sample(limit,YM).assets).toHaveLength(limit);
+    expect(()=>sample(limit+1,YM)).toThrow(role);
+    expect(sample(original,YM_LEGACY).assets).toHaveLength(original);
+    const seconds=sample(original,YM_SECONDS);
+    expect(seconds.assets).toHaveLength(original);
+    expect(()=>multipart({...seconds,model:YM},seconds.assets.map(()=>new Blob()))).toThrow(role);
+  });
+it('includes the managed narration and registered image in Max limits',()=>{
+  const registered=[['face','character','reference_image'],['voice','narration','reference_audio']].map(([assetId,kind,role],i)=>
+    ({recipe:{assetId,kind},media:asset(role!,i)}));
+  const assets=[...Array.from({length:20},(_,i)=>asset('reference_image',i+2)),
+    ...Array.from({length:5},(_,i)=>asset('reference_audio',i+22))];
+  expect(()=>render('测试',{assets,registered,refs:[{assetId:'face',role:'reference_image'}],narration:{assetId:'voice'}}))
+    .toThrow(/reference_image.*21.*reference_audio.*6/u);
+});
+it.each([3.9,30.1])('rejects the original target %s outside the per-second range',seconds=>{
+  expect(()=>render('原稿',{seconds},YM_SECONDS)).toThrow(/4–30/u);
+});
+it('distinguishes the host dotted-name match from a conflicting explicit selection',async()=>{
+  const input={entry:'ym2',message:trigger+':s',intent:'select'};
+  expect(await skillDecision(input)).toMatchObject({model:YM_SECONDS,status:'model_selected',message:'已选 720p 竖屏按秒'});
+  expect(await skillDecision({...input,selectedInUI:true})).toEqual({status:'no_submission'});
+  expect(await skillDecision({...input,entry:'ym2s',message:'只选型号',selectedInUI:true})).toMatchObject({model:YM_SECONDS});
+  expect(await skillDecision({...input,message:trigger})).toMatchObject({model:YM});
+});
+it.each([':S','：s',':s.1',':ss',':s:','/s'])('never maps an invalid per-second suffix %s to a model',async suffix=>{
+  const input={entry:'ym2',message:trigger+suffix,intent:'select'};
+  expect(await skillDecision(input)).toEqual({status:'no_submission'});
+});
+it('uses source ordinals for global IDs and refuses ambiguous ordinals',()=>{
+  const segment={id:'s080',seedance:{sourceSegment:{ordinal:5}}};
+  const story={episodes:[{id:'ep-17',segments:[segment]}]};
+  const exact=parseYingmanScope(story,'ep-17/s080');
+  expect(exact?.episodes[0]?.segmentIds).toEqual(['s080']);
+  expect(parseYingmanScope(story,'第17集第5段')).toEqual(exact);
+  expect(parseYingmanScope(story,'第17集第80段')).toBeUndefined();
+  expect(parseYingmanScope({episodes:[{id:'ep-17',segments:[segment,{id:'s05'}]}]},'第17集第5段')).toBeUndefined();
+});
 it.each(['9:160','9：16','9:16extra','9:16.1'])('bad suffix %s beats UI',async suffix=>{
   expect((await skillDecision({entry:'ym2',message:'$ym2.5sd720p'+suffix+' 生成第1集',intent:'generate',selectedInUI:true})).status).toBe('no_submission');
 });
@@ -137,6 +190,11 @@ it('never grants a legacy or already submitted operation',async()=>{
  const {client,request,job}=operation();
  for(const change of [{route:'圆-BD'},{status:'submitting'},{taskId:'old'}])
    await expect(client.preflight('.',{...job,...change},request)).rejects.toMatchObject({code:'YINGMAN_AUTHORIZATION'});
+ const retired={...request,model:YM_LEGACY} as const;
+ const {projectId,episodeId,segmentId}=job;
+ const requestHash=canonicalSha256({projectId,episodeId,segmentId,request:retired});
+ await expect(client.preflight('.',{...job,model:YM_LEGACY,requestHash,inputHash:requestHash},retired))
+   .rejects.toMatchObject({code:'YINGMAN_AUTHORIZATION'});
 });
 it('never falls back to other keys',async()=>{
  await expect(loadYingmanApiKey({file:resolve('missing-test-key.json'),env:{METASO_API_KEY:'dummy',METASOCLI_IMAGE_API_KEY:'dummy'}})).rejects.toMatchObject({code:'API_KEY_MISSING'});

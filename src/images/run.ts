@@ -12,7 +12,9 @@ import { acquireLease, withProjectWrite } from '../storage/locking.js';
 import { listJobs } from '../jobs/store.js';
 import { runtimeDirectory } from '../jobs/coordinator.js';
 import { buildRequest } from '../metaso/h3.js';
-import { prepareInputs, verifiedFiles } from '../seedance/request.js';
+import { storySelection } from '../yingman/instructions.js';
+import { originalLines } from '../yingman/source.js';
+import { YM_SECONDS, prepareInputs, verifiedFiles } from '../seedance/request.js';
 import type { Fetch } from '../metaso/transport.js';
 import { type ImageClient } from './client.js';
 import { resolvedImage, type ImagePlanRecord, type ImageJobRecord, type ImageRunRecord } from './contracts.js';
@@ -250,12 +252,21 @@ export async function runImages(root:string,id:string,authorize:boolean,deps:Ima
 /** Offline validation only. A new video plan and its own authorization are still required. */
 export async function checkImageVideoInputs(root:string,plan:ImagePlanRecord){
   return withProjectWrite(root,async()=>{const story=await validateImagePlan(root,plan),segments=[];
+    const selected=await storySelection(root,story);
+    const originals=new Map<string,typeof story>();
     for(const binding of plan.scope){const segment=story.episodes.find(e=>e.id===binding.episodeId)!.segments.find(s=>s.id===binding.segmentId)!;
       try{
         if(segment.seedance){
-          const inputs=prepareInputs(story,segment);
+          const ym=selected||segment.seedance.yingmanSeconds;
+          // Preserve the source's actual line endings so the preflight hash is the one sent later.
+          if(ym&&!originals.has(binding.episodeId)){
+            const ids=plan.scope.filter(b=>b.episodeId===binding.episodeId).map(b=>b.segmentId);
+            originals.set(binding.episodeId,await originalLines(root,story,binding.episodeId,ids));
+          }
+          const raw=ym?originals.get(binding.episodeId)!.episodes.find(e=>e.id===binding.episodeId)!.segments.find(s=>s.id===binding.segmentId)!:segment;
+          const inputs=prepareInputs(story,raw,ym?YM_SECONDS:undefined);
           await verifiedFiles(root,inputs);
-          segments.push({...binding,ok:true,provider:'yiciyuang',duration:inputs.duration,promptHash:inputs.promptHash,
+          segments.push({...binding,ok:true,provider:ym?'yingman':'yiciyuang',duration:inputs.duration,promptHash:inputs.promptHash,
             assets:inputs.assets.map(({role,path,mime,sha256})=>({role,path,mime,sha256}))});
         }else{
           const built=await buildRequest(root,story,{...segment,parameters:{...segment.parameters,contextIr:true}});

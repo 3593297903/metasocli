@@ -1,0 +1,6 @@
+interface:
+  display_name: "ym2.5sd720p9:16:s"
+  short_description: "萤漫按秒生成 720p 竖屏视频，按原任务取回指定集段"
+  default_prompt: "$ym2.5sd720p9:16:s"
+policy:
+  allow_implicit_invocation: false

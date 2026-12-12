@@ -261,7 +261,8 @@ def validate_import_draft(raw: Any, request: dict[str, Any], recipe: dict[str, A
         references = segment.get("references", [])
         seedance = segment.get("seedance")
         if "seedance" in segment and (not isinstance(seedance, dict) or
-                set(seedance) - {"assets", "requireAudio", "ratio"} or not isinstance(seedance.get("assets", []), list)):
+                set(seedance) - {"assets", "requireAudio", "ratio", "yingmanSeconds", "sourceSegment"} or
+                seedance.get("yingmanSeconds", True) is not True or not isinstance(seedance.get("assets", []), list)):
             raise ValidationError(f"{request['episodeId']}/{segment_id}: invalid seedance settings")
         limit = 30 if seedance is not None else 9
         if not isinstance(references, list):

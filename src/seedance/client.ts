@@ -6,7 +6,7 @@ import { TaskId } from '../metaso/client.js';
 import { boundedBody, publicHttps, type Fetch } from '../metaso/transport.js';
 import { retryAfter } from '../metaso/client.js';
 import { sha256Hex } from '../storage/canonical.js';
-import { extension, field, resolution, type Model, type Request } from './request.js';
+import { extension, field, isYingman, resolution, type Model, type Request } from './request.js';
 import type { Entry } from './store.js';
 
 const origin='https://api.yiciyuang.com';
@@ -51,7 +51,8 @@ function createEvidence(body:unknown,detail:string,status:number){
     [...current,error].some(v=>v&&(v.success===true||v.accepted===true||v.created===true||acceptedStatus.test(String(v.status))||
       suggestsAcceptance(String(v.message??''))))||error?.task_id!=null||error?.video_id!=null;
   const concurrentLimit=/(?:并发.{0,12}(?:超限|超过.{0,5}上限|达到.{0,5}上限|已达.{0,5}上限|已满)|concurren(?:cy|t)[_ -](?:(?:tasks?|requests?)[_ -])?limit[_ -](?:exceeded|reached)|too many concurrent (?:requests|tasks))/iu;
-  const refusal=clearLimitReason(detail)||current.some(v=>v.accepted===false||v.status==='rejected')||
+  const modelMissing=status===404&&(error??envelope)?.code==='model_not_found';
+  const refusal=clearLimitReason(detail)||modelMissing||current.some(v=>v.accepted===false||v.status==='rejected')||
     error?.accepted===false||error?.status==='rejected'||status===429&&!!error&&concurrentLimit.test(detail)||
     /(?:素材|图片|音频|视频).{0,10}(?:不合规|不支持|无效)|认证失败|积分不足|余额不足|invalid[_ ](?:api[_ ]key|request|file|(?:reference[_ ])?(?:image|audio|video))|insufficient[_ ](?:credits|balance)|unauthorized|unsupported[_ ](?:media|file)/iu.test(detail);
   const scoped=[envelope,error].some(v=>v&&[v.scope,v.limit_scope,v.rate_limit_scope].includes('account'));
@@ -193,7 +194,7 @@ export class SeedClient {
     return data.data;
   }
   async create(model:Model, payload:ReturnType<typeof encodeRequest>){
-    if(model==='seedance-2.5-special1')fail('SEED_CONTRACT','Wrong video provider.');
+    if(isYingman(model))fail('SEED_CONTRACT','Wrong video provider.');
     const data=await this.call(endpoint,{method:'POST',body:payload.body,headers:{'Content-Type':payload.type}});
     const id=data.id??data.task_id;
     if(!id||(data.id&&data.task_id&&data.id!==data.task_id)||(data.model&&data.model!==model))
