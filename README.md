@@ -1,8 +1,8 @@
 # metasocli
 
-当前版本为 `0.2.5`。萤漫按次新单使用 `seedance-2.5-max`，按秒入口使用 `guan-seedance-2.5`，旧订单按原型号取片。[0.2.5 版本记录](docs/VERSION_0.2.5.md) · [0.2.4 版本记录](docs/VERSION_0.2.4.md) · [0.2.3 版本记录](docs/VERSION_0.2.3.md) · [0.2.2 版本记录](docs/VERSION_0.2.2.md) · [0.2.1 版本记录](docs/VERSION_0.2.1.md) · [0.2.0 版本记录](docs/VERSION_0.2.0.md) · [R3 视频容量与恢复](docs/VERSION_SNAPSHOT_20261109_CAPACITY_R3.md) · [一次视频流程](docs/VERSION_SNAPSHOT_20261107_VIDEO_RUN.md) · [一次换提示词](docs/VERSION_SNAPSHOT_20261107_PROMPT_REPLACEMENT.md) · [同 ID 换图](docs/VERSION_SNAPSHOT_20261107_IMAGE_REPLACEMENT.md)
+当前版本为 `0.2.6`。新增 Se2.5 TT 按条生成，复用萤漫的故事和素材，支持跨平台按集段、版号取片。[0.2.6 版本记录与升级](docs/VERSION_0.2.6.md) · [0.2.5 版本记录](docs/VERSION_0.2.5.md) · [0.2.4 版本记录](docs/VERSION_0.2.4.md) · [0.2.3 版本记录](docs/VERSION_0.2.3.md) · [0.2.2 版本记录](docs/VERSION_0.2.2.md) · [0.2.1 版本记录](docs/VERSION_0.2.1.md) · [0.2.0 版本记录](docs/VERSION_0.2.0.md) · [R3 视频容量与恢复](docs/VERSION_SNAPSHOT_20261109_CAPACITY_R3.md) · [一次视频流程](docs/VERSION_SNAPSHOT_20261107_VIDEO_RUN.md) · [一次换提示词](docs/VERSION_SNAPSHOT_20261107_PROMPT_REPLACEMENT.md) · [同 ID 换图](docs/VERSION_SNAPSHOT_20261107_IMAGE_REPLACEMENT.md)
 
-独立的 Node.js / TypeScript CLI，支持从完整剧本或成品视频提示词准备素材，通过 Metaso `MiniMax-H3`、创艺坊或萤漫 Seedance 2.5 提交、查询、恢复和下载视频。Metaso H3 请求自 2026-09-21 起默认启用 `context_ir_enabled:true`。[创艺坊准备与视频入口](docs/SEEDANCE_SKILL.md) · [萤漫提交与取片](docs/YINGMAN.md)
+独立的 Node.js / TypeScript CLI，支持从完整剧本或成品视频提示词准备素材，通过 Metaso `MiniMax-H3`、创艺坊、萤漫 Seedance 2.5 或 Se2.5 TT 提交、查询、恢复和下载视频。Metaso H3 请求自 2026-09-21 起默认启用 `context_ir_enabled:true`。[创艺坊准备与视频入口](docs/SEEDANCE_SKILL.md) · [萤漫提交与取片](docs/YINGMAN.md)
 
 当前源码包含视频四并发持续补位、独立下载，以及 Windows 路径大小写和已完成项目归档的恢复修复。详见 [批次实施报告](docs/VIDEO_BATCH_CONCURRENCY_IMPLEMENTATION_REPORT.md) 与 [独立复核](docs/VIDEO_BATCH_CONCURRENCY_RECHECK.md)。
 
@@ -298,3 +298,7 @@ node dist/cli/main.js resume --root D:\stories\demo --operation <仅需收片的
 ## 萤漫 Seedance 2.5
 
 在独立故事中用 `$yingman2.5sd` 选择一次萤漫，随后可说“生成第一集第一段视频”或“取回第十六集第一、三段”。生成按分镜顺序逐段提交，最后一个任务号落盘即返回。普通取回每段只查最新版一轮，未取旧版会附上补取口令。`$ym2.5sd720p9:16` 选择按次的 `seedance-2.5-max`（5–30 秒，最多 20 图、5 音频、5 视频），`$ym2.5sd720p9:16:s` 选择按秒的 `guan-seedance-2.5`（4–30 秒，最多 30 图、10 音频、10 视频）。只选型号不创建视频。可直接说“$ym2.5sd720p9:16:s 生成第17集第5段视频”。安装、续发、多版选择和正式 MP4 路径见[萤漫操作说明](docs/YINGMAN.md)。
+
+## Se2.5 TT 视频
+
+用 `$yingman2.5sd` 准备故事，再用 `$nzt2.5tt720p9:16(350) 生成第1集第3段` 选择 TT 按条生成。只发口令仅选型。混用萤漫按次、按秒和 TT 后说“取回第1集”可按每段最新版取回，CLI 用 `seedance collect --root . --episodes ep-1`。TT 独立密钥通过 `node scripts/connect-nzt-local.mjs` 在本机填写。详见[选型、素材与续收](docs/YINGMAN.md#tt-与混合收片)和[变更记录](docs/SE25TT.md)。

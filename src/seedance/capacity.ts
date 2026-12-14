@@ -18,22 +18,22 @@ async function stillHeld(slot:Slot) {
     return (job.status==='queued'||job.status==='running') && !job.lastError;
   }catch{return false;} // An unavailable story releases the local reservation under the existing policy.
 }
-const accountDirectory=(runtime:string|undefined,credentialRef:string)=>
-  join(runtimeDirectory(runtime),'yingman',parse(z.string().regex(/^[a-f0-9]{64}$/u),credentialRef));
+const accountDirectory=(runtime:string|undefined,credentialRef:string,provider:string)=>
+  join(runtimeDirectory(runtime),provider,parse(z.string().regex(/^[a-f0-9]{64}$/u),credentialRef));
 async function cooldown(dir:string){
   const file=await safePath(join(dir,'cooldown.json'));
   return await exists(file)?parse(z.number().int().nonnegative(),await readJson(file)):0;
 }
-export async function coolYingmanAccount(runtime:string|undefined,credentialRef:string,until:number){
-  const dir=accountDirectory(runtime,credentialRef),lock=await waitLease(await safePath(join(dir,'slots.lock')));
+export async function coolYingmanAccount(runtime:string|undefined,credentialRef:string,until:number,provider='yingman'){
+  const dir=accountDirectory(runtime,credentialRef,provider),lock=await waitLease(await safePath(join(dir,'slots.lock')));
   try{await writeJson(await safePath(join(dir,'cooldown.json')),Math.max(until,await cooldown(dir)));}
   finally{await lock.release();}
 }
 
 // Use the existing slot format so a live older sender is visible to the new scheduler.
 // Only its live request lease protects a POST. A remote queue or a dead PID needs no poll.
-export async function claimYingmanPost(root:string,runtime:string|undefined,operation:string,credentialRef:string){
-  const dir=accountDirectory(runtime,credentialRef),file=await safePath(join(dir,'slots.json'));
+export async function claimYingmanPost(root:string,runtime:string|undefined,operation:string,credentialRef:string,provider='yingman'){
+  const dir=accountDirectory(runtime,credentialRef,provider),file=await safePath(join(dir,'slots.json'));
   const lock=await waitLease(await safePath(join(dir,'slots.lock')));
   try{
     const retryAt=await cooldown(dir);
@@ -56,11 +56,11 @@ export async function claimYingmanPost(root:string,runtime:string|undefined,oper
 /** One local installation pool across stories and resolutions, independent of the remote task record. */
 export async function capacity(root:string,runtime:string|undefined,operation:string,limit:number,action:'claim'|'restore'|'release'){
   const job=await seedOperation(root,operation);
-  if(job?.provider==='yingman' && !job.credentialRef) return false;
-  const dir=join(runtimeDirectory(runtime),job?.provider==='yingman'?'yingman/'+job.credentialRef:'seedance'),file=await safePath(join(dir,'slots.json'));
+  if((job?.provider==='yingman'||job?.provider==='nzt') && !job.credentialRef) return false;
+  const dir=join(runtimeDirectory(runtime),(job?.provider==='yingman'||job?.provider==='nzt')?job.provider+'/'+job.credentialRef:'seedance'),file=await safePath(join(dir,'slots.json'));
   const lock=await waitLease(await safePath(join(dir,'slots.lock')));
   try{
-    if(action==='claim'&&job?.provider==='yingman'&&await cooldown(dir)>Date.now())return false;
+    if(action==='claim'&&(job?.provider==='yingman'||job?.provider==='nzt')&&await cooldown(dir)>Date.now())return false;
     let slots=await exists(file)?parse(Slots,await readJson(file)):[];
     const mine=slots.findIndex(s=>samePath(s.root,root)&&s.operation===operation);
     if(action!=='release'){

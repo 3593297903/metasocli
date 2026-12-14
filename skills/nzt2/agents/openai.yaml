@@ -1,0 +1,6 @@
+interface:
+  display_name: "nzt2.5tt720p9:16(350)"
+  short_description: "TT 按条生成 720p 竖屏视频，按原单取回指定集段"
+  default_prompt: "$nzt2.5tt720p9:16(350)"
+policy:
+  allow_implicit_invocation: false

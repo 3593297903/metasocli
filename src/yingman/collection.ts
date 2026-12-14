@@ -15,10 +15,10 @@ import { batchAttempt, batchAuthorized, fixedVersions, lockRequests, readPlan, s
 import { collectYingmanOperation, recoverSubmissionRecord, recoverYingmanHistory } from '../seedance/run.js';
 
 export async function collectionCatalog(root:string,story:Story){
-  return {episodes:(await yingmanHistory(root,story)).episodes};
+  return {episodes:(await yingmanHistory(root,story,true)).episodes};
 }
 async function bookedRetries(root:string){
-  const history=await yingmanHistory(root,await loadStory(root));
+  const history=await yingmanHistory(root,await loadStory(root),true);
   return [...history.jobs.values()].filter(j=>j.retryOf&&j.status==='prepared');
 }
 export async function submissionAttempts(root:string,plan:SeedPlan,bookings?:State[]){
@@ -70,7 +70,7 @@ export async function unfinishedSubmissions(root:string){
   const pending=[],held=[],bookings=await bookedRetries(root);
   for(const id of await recordIds(root,'authorizations')){
     const plan=await readPlan(root,id);
-    if(plan.route!=='auto'||!await batchAuthorized(root,plan,false))continue;
+    if(plan.provider!=='nzt'&&plan.route!=='auto'||!await batchAuthorized(root,plan,false))continue;
     const snapshot=await submissionAttempts(root,plan,bookings);
     if(snapshot.unfinished)pending.push({batchId:id,model:plan.model,scopeHash:plan.scopeHash});
     held.push(...snapshot.held);
@@ -81,7 +81,7 @@ export async function unfinishedSubmissions(root:string){
 
 type CollectScope={episodes?:string[];selection?:unknown;operation?:string;task?:string;batch?:string;
   version?:number;allVersions?:boolean;wait?:boolean;runtime?:string};
-export async function collectYingman(root:string,scope:CollectScope){
+export async function collectYingman(root:string,scope:CollectScope,unified=false){
   if([scope.episodes,scope.selection,scope.operation,scope.task].filter(x=>x!==undefined).length!==1||
      (scope.version!==undefined&&(!Number.isSafeInteger(scope.version)||scope.version<1||scope.allVersions))||
      ((scope.operation||scope.task)&&(scope.version||scope.allVersions||scope.batch)))
@@ -91,8 +91,8 @@ export async function collectYingman(root:string,scope:CollectScope){
   const story=await loadStory(root);
   const selected=scope.selection===undefined?undefined:parse(Selection,scope.selection).episodes;
   const filterPlan=scope.batch?await readPlan(root,scope.batch):undefined;
-  if(filterPlan&&filterPlan.provider!=='yingman')fail('BATCH_SCOPE','请指定萤漫批次。');
-  const history=await yingmanHistory(root,story);
+  if(filterPlan&&filterPlan.provider!=='yingman'&&!(unified&&filterPlan.provider==='nzt'))fail('BATCH_SCOPE','请指定萤漫批次。');
+  const history=await yingmanHistory(root,story,unified);
   let exact:State|undefined;
   if(scope.operation)exact=history.jobs.get(scope.operation);
   if(scope.task){
@@ -101,6 +101,7 @@ export async function collectYingman(root:string,scope:CollectScope){
       try{if((j.taskId??(await savedAcceptance(root,j))?.identity.taskId)===scope.task)matches.push(j);}
       catch(error){history.issues.push({episodeId:j.episodeId,segmentId:j.segmentId,operationId:j.operationId,issue:publicError(error)});}
     }
+    if(unified&&matches.length>1)fail('SEED_STATE','任务号对应多个原单，请指定 --operation '+matches.map(j=>j.provider+' '+j.operationId).join(' / '));
     if(matches.length>1){const account=await YingmanClient.configured();matches=matches.filter(j=>j.credentialRef===account.credentialRef);}
     if(matches.length===1)exact=matches[0];
   }
@@ -148,7 +149,7 @@ export async function collectYingman(root:string,scope:CollectScope){
       }
       if(damaged.length)continue;
       const order=await fixedVersions(root,attempts);
-      const describe=(j:State)=>({model:j.model,operationId:j.operationId,taskId:j.taskId,startedAt:startedAt(j),acceptedAt:j.submittedAt,
+      const describe=(j:State)=>({provider:j.provider,cost:j.cost,model:j.model,operationId:j.operationId,taskId:j.taskId,startedAt:startedAt(j),acceptedAt:j.submittedAt,
         version:order.version(j),batches:[...new Set([j.planId,...pins.filter(b=>b.operationId===j.operationId).map(b=>b.batchId)])],status:j.status});
       const eligible=(jobs:State[])=>jobs.filter(j=>(!targetId||j.operationId===targetId)&&(!filterPlan||j.operationId===boundId));
       const details=async(j:State)=>{
@@ -228,6 +229,6 @@ export async function collectYingman(root:string,scope:CollectScope){
   const unfinished=new Set(segments.filter(s=>!('output' in s&&s.output)).map(s=>s.episodeId+'/'+s.segmentId));
   const delivered=rows.length-unfinished.size;
   const state=delivered===rows.length?'complete':'partial';
-  return {exitCode:segments.some(s=>'issue' in s&&s.issue)?2:0,data:{provider:'yingman',projectId:story.projectId,root,state,
+  return {exitCode:segments.some(s=>'issue' in s&&s.issue)?2:0,data:{provider:unified?'seedance':'yingman',projectId:story.projectId,root,state,
     total:rows.length,delivered,segments:resultRows,reminders,exceptions,submissions,unlocated:history.issues.filter(i=>!i.episodeId)}};
 }

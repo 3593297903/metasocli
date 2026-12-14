@@ -10,6 +10,7 @@ export const seedanceEntries = {
   yiciyuang2: { trigger: '$yiciyuang2.5cli', purpose: 'story' },
   yingman2: { trigger:'$yingman2.5sd', purpose:'story', provider:'yingman' },
   ym2: { trigger:'$ym2.5sd720p9:16', purpose:'video', provider:'yingman', model:'seedance-2.5-max' },
+  nzt2: { trigger:'$nzt2.5tt720p9:16(350)', purpose:'video', provider:'nzt', model:'sd-2.5-fullblood' },
   ym2s: { trigger:'$ym2.5sd720p9:16:s', purpose:'video', provider:'yingman', model:'guan-seedance-2.5' },
 };
 const absolutePath = z.string().refine(isAbsolute, 'Expected an absolute path');
@@ -27,7 +28,7 @@ const requestSchema = z.object({
 
 // The Skill supplies intent after reading the user's own message. These checks
 // also reject frequent ambiguous matches made by Codex's dotted-name parser.
-const tokens = /\$(?:(?:ym|yingman)[a-zA-Z0-9_.:：-]*|(?:ycy|yiciyuang)[a-zA-Z0-9_.-]*)/giu;
+const tokens = /\$(?:nzt[a-zA-Z0-9_.:：()（）-]*|(?:ym|yingman)[a-zA-Z0-9_.:：-]*|(?:ycy|yiciyuang)[a-zA-Z0-9_.-]*)/giu;
 function plainInstruction(text) {
   return text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`|“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"/gu, ' ').trim();
 }
@@ -51,10 +52,10 @@ function isDiscussion(text) {
 
 async function yingmanDecision(input,entry){
   const no={status:'no_submission'};
-  const videos=[seedanceEntries.ym2,seedanceEntries.ym2s];
+  const videos=[seedanceEntries.ym2,seedanceEntries.ym2s,seedanceEntries.nzt2];
   // Codex may attach the shorter dotted-name wrapper even for the complete :s token.
   const typed=videos.find(v=>input.message.trim().match(tokens)?.[0]===v.trigger);
-  if(typed&&entry.purpose==='video'){
+  if(typed&&(entry.purpose==='video'||typed===seedanceEntries.nzt2&&input.message.trim().startsWith(typed.trigger))){
     if(input.selectedInUI&&entry!==typed)return no;
     entry=typed;
   }
@@ -73,10 +74,11 @@ async function yingmanDecision(input,entry){
   const {canonicalSha256}=await import('../dist/storage/canonical.js');
   const root=input.root?await realpath(await safePath(input.root)):undefined;
   const story=root&&await exists(resolve(root,'metasocli.yaml'))?await loadStory(root):undefined;
-  if(!prefix&&input.prior){
+  const existingOrder=['collect','status','continue'].includes(input.intent);
+  if(!explicit&&!existingOrder&&input.prior){
     const previous=videos.find(v=>v.trigger===input.prior.message.trim());
     if(!previous||!story||!samePath(await realpath(input.prior.root),root)||
-       (previous===seedanceEntries.ym2s||input.prior.projectId)&&input.prior.projectId!==story.projectId||
+       (previous===seedanceEntries.nzt2||previous===seedanceEntries.ym2s||input.prior.projectId)&&input.prior.projectId!==story.projectId||
        input.selectedInUI&&entry!==previous)return no;
     entry=previous;
   }
@@ -84,14 +86,16 @@ async function yingmanDecision(input,entry){
     if(story)await storySelection(root,story,true);
     return {status:'prepare_story',root,projectId:story?.projectId};
   }
-  if(!explicit&&!input.prior&&(!story||!await storySelection(root,story)))return no;
-  if(!explicit&&!input.prior&&entry===seedanceEntries.ym2s)return no;
+  if(!explicit&&(!input.prior||existingOrder)&&(!story||!await storySelection(root,story)))return no;
+  if(!explicit&&!existingOrder&&!input.prior&&(entry===seedanceEntries.ym2s||entry===seedanceEntries.nzt2))return no;
   let model=entry.model??seedanceEntries.ym2.model;
   if(entry.purpose==='video'&&(!command||input.intent==='select')){
     const prior=story?{root,projectId:story.projectId,message:entry.trigger}:undefined;
-    return {status:'model_selected',model,prior,message:entry===seedanceEntries.ym2s?'已选 720p 竖屏按秒':'已选 720p 竖屏按次'};
+    return {status:'model_selected',model,prior,message:entry===seedanceEntries.nzt2?'已选 TT 720p 竖屏按条':entry===seedanceEntries.ym2s?'已选 720p 竖屏按秒':'已选 720p 竖屏按次'};
   }
-  const parsed=yingmanCommand(command);
+  const another=explicit&&entry.purpose==='video'&&/^再生成.+一版$/u.test(command);
+  const parsed=yingmanCommand(another?command.slice(1,-2):command);
+  if(entry.provider==='nzt'&&parsed?.action==='assets')return no;
   if(!parsed||!root||!story)return no;
   if(parsed.action==='assets'&&['assets','generate'].includes(input.intent)){
     let plan;
@@ -105,7 +109,7 @@ async function yingmanDecision(input,entry){
     }
     return {status:'run',args:['images','run','--root',root,'--plan',plan.planId,'--confirm','--summary']};
   }
-  const args=['video','run','--root',root,'--provider','yingman'];
+  const args=['video','run','--root',root];
   let otherHeld;
   if(parsed.action==='continue'&&['continue','generate'].includes(input.intent)){
     const {unfinishedSubmissions}=await import('../dist/yingman/collection.js');
@@ -119,6 +123,7 @@ async function yingmanDecision(input,entry){
     }
     if(!parsed.batch)otherHeld=held.filter(r=>r.batchId!==choices[0].batchId);
     model=choices[0].model;
+    // A continuation is bound to the original authorization, even under a different wrapper.
     args.push('--model',model,'--batch',choices[0].batchId,'--expect-scope',choices[0].scopeHash,'--confirm','--submit-only','--continue-submission');
   }else{
     if(!parsed.scope||!({generate:['generate'],preview:['prepare'],collect:['collect','status']}[parsed.action]??[]).includes(input.intent))return no;
@@ -141,11 +146,13 @@ async function yingmanDecision(input,entry){
     }else{
       const file=await seedPath(root,'selections/'+canonicalSha256(selection)+'.json');
       await writeJson(file,selection);
-      if(parsed.action==='collect')return {status:'run',args:['yingman','collect','--root',root,'--selection',file,
+      if(parsed.action==='collect')return {status:'run',args:['seedance','collect','--root',root,'--selection',file,
         ...(parsed.wait?['--wait']:[]),...(parsed.version?['--version',String(parsed.version)]:[]),...(parsed.allVersions?['--all-versions']:[])]};
       args.push('--selection',file);
     }
   }
+  args.splice(4,0,'--provider',model===seedanceEntries.nzt2.model?'nzt':'yingman');
+  if(another)args.push('--new-version');
   if(input.deliveryRoot&&args.includes('--submit-only')&&!samePath(input.deliveryRoot,root))args.push('--delivery-root',input.deliveryRoot);
   return {status:'run',model,args,otherHeld};
 }
@@ -154,7 +161,7 @@ export async function skillDecision(value) {
   const input = requestSchema.parse(value);
   const entry = seedanceEntries[input.entry];
   const expected = entry.trigger;
-  if(entry.provider==='yingman')return yingmanDecision(input,entry);
+  if(entry.provider==='yingman'||entry.provider==='nzt')return yingmanDecision(input,entry);
   if(['assets','collect','continue'].includes(input.intent))return {status:'no_submission'};
   const requestTokens = input.message.match(tokens) ?? [];
   let selected = mentioned(input.message, expected, input.selectedInUI);

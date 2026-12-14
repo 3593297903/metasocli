@@ -8,7 +8,7 @@ import { seedanceEntries } from './seedance-skill.mjs';
 
 const installRoot = await realpath(dirname(dirname(fileURLToPath(import.meta.url))));
 const ym = process.argv[3]==='--yingman';
-const entries = Object.keys(seedanceEntries).filter(id=>(seedanceEntries[id].provider==='yingman')===ym);
+const entries = ym ? ['yingman2','ym2','ym2s','nzt2'] : ['ycy480sd2','ycy720sd2','yiciyuang2'];
 const scope = process.argv[2];
 if (!['--repo', '--user'].includes(scope) || process.argv.length !== (ym?4:3)) {
   throw Error('Usage: node scripts/install-seedance-skills.mjs --repo|--user [--yingman]');
@@ -36,6 +36,7 @@ const sha256 = value => createHash('sha256').update(value).digest('hex');
 // this installation, after verifying the prep body's original checksum.
 const legacyYM={
   yingman2:[
+    ['a53e68ac5c3cabdf624927936e6fbdada7f2d889e75f80678421ca3c84d4b8bf','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],
     ['3005eca9e0d3a857bee4954eb16837910588c7a3146601bb9fea183929caf704','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],
     ['8532eecaf8b37544cf5660ecafbf46dc2d5676854c502bbfbf065a7f208c8008','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],
     ['0acee9d66e62e81295cb34b5584c6a791372af8614d29155a3c9a33eceaa90bb','fdaade67897b2923072bf5863560249102550fb71bbd1b5aca169ef668ff3e03'],

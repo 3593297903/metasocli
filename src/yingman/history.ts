@@ -9,7 +9,7 @@ import { fail, isCode, publicError } from '../core/errors.js';
 import { inReview, reconcileOutput } from '../jobs/video.js';
 import { readJson } from '../storage/io.js';
 import { exists, projectPath } from '../storage/paths.js';
-import { yingmanBilling } from '../seedance/request.js';
+import { videoBilling } from '../seedance/request.js';
 import { readPlan, seedOperation, seedPath, type State } from '../seedance/store.js';
 
 type Row=Pick<State,'episodeId'|'segmentId'>;
@@ -21,19 +21,19 @@ export async function recordIds(root:string,folder:string){
 }
 
 // Read each original once. Batch pins also identify a damaged or missing operation by segment.
-export async function yingmanHistory(root:string,story:Story){
+export async function yingmanHistory(root:string,story:Story,unified=false){
   const jobs=new Map<string,State>(),unreadable=new Map<string,Problem>(),issues:Problem[]=[],bindings:Binding[]=[];
   for(const operationId of await recordIds(root,'operations')){
     try{
       const job=await seedOperation(root,operationId);
-      if(job?.provider==='yingman'&&job.projectId===story.projectId)jobs.set(operationId,job);
+      if((job?.provider==='yingman'||unified&&job?.provider==='nzt')&&job.projectId===story.projectId)jobs.set(operationId,job);
     }catch(error){unreadable.set(operationId,{operationId,issue:publicError(error)});}
   }
   const dir=await seedPath(root,'bindings');
   for(const batchId of await exists(dir)?await readdir(dir):[]){
     try{
       const plan=await readPlan(root,batchId);
-      if(plan.provider!=='yingman')continue;
+      if(plan.provider!=='yingman'&&!(unified&&plan.provider==='nzt'))continue;
       for(const {episodeId,segmentId,requestHash} of plan.items){
         const row={episodeId,segmentId,batchId};
         let operationId:string|undefined;
@@ -43,7 +43,7 @@ export async function yingmanHistory(root:string,story:Story){
           operationId=parse(z.uuid(),await readJson(file));
           bindings.push({...row,operationId});
           const job=jobs.get(operationId);
-          if(!job||job.requestHash!==requestHash||job.episodeId!==episodeId||job.segmentId!==segmentId||job.route!==plan.route)
+          if(!job||job.requestHash!==requestHash||job.episodeId!==episodeId||job.segmentId!==segmentId||job.provider!==plan.provider||job.route!==plan.route)
             fail('SEED_STATE','批次绑定的原操作缺失、损坏或归属不符。');
         }catch(error){issues.push({...row,operationId,issue:(operationId&&unreadable.get(operationId)?.issue)||publicError(error)});}
       }
@@ -67,7 +67,7 @@ export async function yingmanHistory(root:string,story:Story){
 const quotePath=(path:string)=>/[$\x60"]/u.test(path)?"'"+path.replaceAll("'","''")+"'":'"'+path+'"';
 export function operationCommand(root:string,job:State,local=false){
   const cli=local?'node '+quotePath(fileURLToPath(new URL('../cli/main.js',import.meta.url))):'metasocli';
-  return cli+' yingman collect --root '+quotePath(resolve(root))+' --operation '+job.operationId;
+  return cli+(job.provider==='nzt'?' seedance':' yingman')+' collect --root '+quotePath(resolve(root))+' --operation '+job.operationId;
 }
 
 export async function uncollected(root:string,job:State,version?:number,ordinal?:number){
@@ -88,6 +88,6 @@ export async function uncollected(root:string,job:State,version?:number,ordinal?
   const scope=ep&&seg?'第'+Number(ep[1])+'集第'+(ordinal??Number(seg[1]))+'段':job.episodeId+'/'+job.segmentId;
   const command=version?'取回'+scope+'的第'+('零一二三四五六七八九十'[version]??version)+'版':
     operationCommand(root,job);
-  return {model:job.model,billing:yingmanBilling(job.model),episodeId:job.episodeId,segmentId:job.segmentId,version,operationId:job.operationId,taskId:job.taskId,
+  return {provider:job.provider,model:job.model,billing:videoBilling(job.model),episodeId:job.episodeId,segmentId:job.segmentId,version,operationId:job.operationId,taskId:job.taskId,
     startedAt:startedAt(job),acceptedAt:job.submittedAt,status:job.status,lastKnown,command,exactCommand:operationCommand(root,job)};
 }

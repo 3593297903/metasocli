@@ -20,14 +20,19 @@ import { submissionChain, unattemptedYingman } from './store.js';
 import { withProjectWrite } from '../storage/locking.js';
 import { readJson,writeJson } from '../storage/io.js';
 import { exists } from '../storage/paths.js';
-import { YM, YM_LEGACY, isYingman, yingmanBilling, Model, resolution, verifiedFiles, type Request } from './request.js';
+import { NztClient } from '../niuzhatian/client.js';
+import { checkFiles } from '../niuzhatian/media.js';
+import { segmentOperation, taskIndex } from './store.js';
+import { NZT, YM, YM_LEGACY, isStoryVideo, isYingman, videoBilling, Model, resolution, verifiedFiles, type Request } from './request.js';
 import { batchAttempt, batchAuthorized, currentRequest, deliveryAttempt, frozenItem, initial, lockRequests, matchesEntry, prepare, readPlan, receipt, save, seedOperation, stateFor, type Entry, type State, type SeedPlan } from './store.js';
 import { correctedRetry, matchedHeads, renderPair } from './compatibility.js';
 import { TaskId } from '../contracts/task.js';
 import { redact } from '../metaso/client.js';
 
-const configured=(model:Model)=>isYingman(model)?YingmanClient.configured():SeedClient.configured();
+const directClient=(model:Model)=>model===NZT?NztClient.configured():YingmanClient.configured();
+const configured=(model:Model)=>isStoryVideo(model)?directClient(model):SeedClient.configured();
 function requireAutomaticRoute(plan:SeedPlan,job:State){
+  if(plan.provider==='nzt'&&job.provider==='nzt')return;
   if(plan.route!=='auto'||job.route!=='auto')
     fail('YINGMAN_LEGACY_SCOPE','旧圆-BD 授权不能创建或重试。请重新点名集段，建立平台自动选线计划。已有任务按原操作号续收。');
 }
@@ -46,22 +51,22 @@ async function checkLegacy(root:string,plan:SeedPlan,item:Entry){
       fail('OUTSTANDING_ORDER','同内容已有旧萤漫操作 '+old.operationId+'（'+old.status+'），请按原号核对或续收，未创建新单。');
   }
 }
-async function checkOutstanding(root:string,item:Entry,route:State['route'],separateVersion?:{credentialRef?:string}) {
+async function checkOutstanding(root:string,item:Entry,route:State['route'],separateVersion?:{credentialRef?:string;another?:boolean},index?:Map<string,string>) {
   const pending=['submitting','submit_unknown','queued','running','query_unknown','generated'];
   const dir=await seedPath(root,'operations');
   const orders=await listJobs(root);
   if(await exists(dir))for(const file of await readdir(dir)){
     if(!file.endsWith('.json'))continue;
-    const job=await seedOperation(root,file.slice(0,-5));
+    const job=await segmentOperation(root,file,item,index);
     if(!job)continue;
     if(job.requestHash===item.requestHash){
       if(job.route===route)continue;
       if(job.status==='downloaded')fail('OUTSTANDING_ORDER','此段已有成片，请核对原操作 '+job.operationId);
     }
     // An explicitly selected new prompt may have its own queued original on the same account.
-    if(separateVersion&&job.provider==='yingman'&&job.route==='auto'&&job.episodeId===item.episodeId&&job.segmentId===item.segmentId&&
+    if(separateVersion&&(job.provider==='yingman'&&job.route==='auto'||job.provider==='nzt')&&job.episodeId===item.episodeId&&job.segmentId===item.segmentId&&
        job.requestHash!==item.requestHash&&job.taskId&&['queued','running','generated'].includes(job.status)&&
-       (!separateVersion.credentialRef||job.credentialRef===separateVersion.credentialRef)){
+       (separateVersion.another||!separateVersion.credentialRef&&job.route===route||job.credentialRef===separateVersion.credentialRef)){
       await originalEntry(root,job);continue;
     }
     orders.push(job);
@@ -71,13 +76,13 @@ async function checkOutstanding(root:string,item:Entry,route:State['route'],sepa
 }
 type Options={batch?:string;model?:string;episodes?:string[];selection?:unknown;concurrency?:number;expectScope?:string;
   confirm:boolean;verifyAv:boolean;runtime?:string;pollIntervalMs?:number;maxPolls?:number;operation?:string;recheck?:'resume'|'status';observeOnly?:boolean;retryOf?:string;acceptUnknown?:boolean;
-  capacityWaitMs?:number;capacityPollMs?:number;submitOnly?:boolean;continueSubmission?:boolean;deliveryRoot?:string};
+  another?:boolean;capacityWaitMs?:number;capacityPollMs?:number;submitOnly?:boolean;continueSubmission?:boolean;deliveryRoot?:string};
 type Result={state:'done'|'poll'|'capacity'|'download'; delay?:number; retryAt?:number; accountPauseWithoutTime?:boolean};
 const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
 const complete=(job:State)=>['generated','downloaded','failed','cancelled'].includes(job.status);
 function accepted(job:State){return job.status==='queued'||job.status==='running'||job.status==='query_unknown';}
 async function retrySameRequest(root:string,plan:SeedPlan,item:Entry,parent:State,job:State,acceptUnknown:boolean){
-  if(isYingman(plan.model)&&parent.successorId){
+  if(isStoryVideo(plan.model)&&parent.successorId){
     const child=await seedOperation(root,parent.successorId);
     if(!child||child.planId!==parent.planId||child.credentialRef!==parent.credentialRef||child.retryOf!==parent.operationId||
        child.projectId!==parent.projectId||child.attempt!==parent.attempt+1||child.requestHash!==parent.requestHash)
@@ -87,7 +92,7 @@ async function retrySameRequest(root:string,plan:SeedPlan,item:Entry,parent:Stat
   }
   if(job.operationId===parent.operationId){
     const unknown=job.status==='submit_unknown';
-    const newVersion=isYingman(plan.model)&&['generated','downloaded'].includes(job.status);
+    const newVersion=isStoryVideo(plan.model)&&['generated','downloaded'].includes(job.status);
     if(unknown!==acceptUnknown || (!unknown&&!newVersion&&!['failed','cancelled'].includes(job.status)))
       fail('RETRY_CONFLICT','Retry requires the applicable terminal or uncertain original attempt.');
     const fresh=await verifiedRequest(root,item,plan.model);
@@ -102,7 +107,7 @@ async function retrySameRequest(root:string,plan:SeedPlan,item:Entry,parent:Stat
   return job;
 }
 async function interrupted(root:string,job:State) {
-  if(job.provider==='yingman'&&!job.taskId)await restoreYingmanAttempt(root,job);
+  if(isStoryVideo(job.model)&&!job.taskId)await restoreYingmanAttempt(root,job);
   if(job.status!=='submitting')return job;
   const persisted=await seedOperation(root,job.operationId);
   if(persisted?.taskId && persisted.credentialRef===job.credentialRef && persisted.requestHash===job.requestHash)return persisted;
@@ -123,7 +128,7 @@ function applyObservation(job:State,result:Awaited<ReturnType<SeedClient['query'
 
 async function verifiedRequest(root:string,item:Entry,model:Model){
   const story=await loadStory(root);
-  const view=isYingman(model)?await originalLines(root,story,item.episodeId,[item.segmentId]):story;
+  const view=isStoryVideo(model)?await originalLines(root,story,item.episodeId,[item.segmentId]):story;
   const fresh=currentRequest(view,{episodeId:item.episodeId,segmentId:item.segmentId},model);
   const episode=story.episodes.find(e=>e.id===item.episodeId)!;
   const segment=episode.segments.find(s=>s.id===item.segmentId)!;
@@ -139,12 +144,13 @@ async function verifiedRequest(root:string,item:Entry,model:Model){
 function yingmanSummary(item:Entry,model:Model){
   const r=item.request;
   const counts=Object.fromEntries(['image','audio','video'].map(k=>[k,r?.assets.filter(a=>a.role==='reference_'+k).length??0]));
-  return {billing:yingmanBilling(model),sourceSegment:item.sourceSegment,targetDuration:r?.targetDuration,duration:r?.duration,counts};
+  return {billing:videoBilling(model),sourceSegment:item.sourceSegment,targetDuration:r?.targetDuration,duration:r?.duration,counts};
 }
 async function previewYingman(root:string,item:Entry,plan:SeedPlan){
   const {request}=await verifiedRequest(root,item,plan.model);
   await checkOutstanding(root,item,plan.route,plan.route==='auto'?{}:undefined);
-  await checkedMultipart(root,request,await verifiedFiles(root,request));
+  const files=await verifiedFiles(root,request);
+  if(plan.model===NZT)checkFiles(request,files);else await checkedMultipart(root,request,files);
 }
 async function accountGrant(root:string,plan:SeedPlan,item:Entry,job:State,client:SeedClient,commit:boolean){
   const original=job.planId===plan.batchId?plan:await readPlan(root,job.planId);
@@ -153,7 +159,7 @@ async function accountGrant(root:string,plan:SeedPlan,item:Entry,job:State,clien
     const grants=[];
     for(const p of new Set([plan,original])){
       const path=await seedPath(root,'accounts/'+p.batchId+'.json');
-      const grant={credentialRef:client.credentialRef,scopeHash:p.scopeHash,provider:'yingman',route:p.route};
+      const grant={credentialRef:client.credentialRef,scopeHash:p.scopeHash,provider:p.provider,route:p.route};
       if(!await exists(path))grants.push({path,grant});
       else if(canonicalSha256(await readJson(path))!==canonicalSha256(grant))
         fail('CREDENTIAL_CHANGED','此批次必须使用原账号和授权范围。');
@@ -163,10 +169,22 @@ async function accountGrant(root:string,plan:SeedPlan,item:Entry,job:State,clien
 }
 async function submit(root:string,plan:SeedPlan,item:Entry,job:State,client:SeedClient,options:Options):Promise<Result>{
   const fresh=await verifiedRequest(root,item,plan.model);
-  const ym=isYingman(plan.model);
+  const ym=isStoryVideo(plan.model);
   let payload:ReturnType<typeof encodeRequest>;
-  if(client instanceof YingmanClient){
-    await checkOutstanding(root,item,plan.route,options.submitOnly?{credentialRef:client.credentialRef}:undefined);
+  if(client instanceof NztClient){
+    await checkOutstanding(root,item,plan.route,{credentialRef:client.credentialRef,another:options.another},client.index);
+    await accountGrant(root,plan,item,job,client,true);
+    try{
+      payload=await client.prepareTT(root,job,fresh.request,()=>verifiedRequest(root,item,plan.model));
+    }catch(error){
+      if(error instanceof ApiError){
+        if(error.accountCooldown&&error.retryMs>0)await coolYingmanAccount(options.runtime,client.credentialRef,Date.now()+error.retryMs,'nzt');
+        fail(error.accountCooldown?'NZT_PAUSED':'NZT_UPLOAD',error.message);
+      }
+      throw error;
+    }
+  }else if(client instanceof YingmanClient){
+    await checkOutstanding(root,item,plan.route,options.submitOnly?{credentialRef:client.credentialRef,another:options.another}:undefined);
     requireAutomaticRoute(plan,job);
     const checked=await client.preflight(root,job,fresh.request);
     payload=checked.payload;job.uploads=checked.uploads;
@@ -179,25 +197,26 @@ async function submit(root:string,plan:SeedPlan,item:Entry,job:State,client:Seed
     payload=encodeRequest(resolved,files);
   }
   job.credentialRef=client.credentialRef;
-  if(!(client instanceof YingmanClient))await markGenerating(root,job);
+  if(!ym)await markGenerating(root,job);
   let taskId:string;
   try {
-    taskId=client instanceof YingmanClient?await client.create(plan.model,payload,job):await client.create(plan.model,payload);
+    taskId=client instanceof YingmanClient||client instanceof NztClient?await client.create(plan.model,payload,job):await client.create(plan.model,payload);
   }catch(e){
     if(ym&&(job.status==='prepared'||isCode(e,'YINGMAN_DISPATCH_STATE')))throw e;
     const rejected=e instanceof ApiError&&(ym?e.createRejected:[400,401,403,404,413,415,422].includes(e.status));
     const accountPaused=ym&&e instanceof ApiError&&e.accountCooldown;
     if(rejected&&ym)job.createRejectionSource='response';
     job.status=rejected?'failed':'submit_unknown';
-    job.lastError={code:rejected?(ym?'YINGMAN_CREATE_REJECTED':'CREATE_REJECTED'):'SUBMIT_UNKNOWN',
+    job.lastError={code:rejected?(isYingman(plan.model)?'YINGMAN_CREATE_REJECTED':'CREATE_REJECTED'):'SUBMIT_UNKNOWN',
       message:e instanceof ApiError?client.rejection(e,item,payload.type.startsWith('multipart/')):
         ym&&isCode(e,'YINGMAN_CREATE_PROMPT_MISMATCH')?publicError(e).message:'创建回执缺失，请核对原操作。'};
     await save(root,job);
-    if(accountPaused&&e.retryMs>0)await coolYingmanAccount(options.runtime,client.credentialRef,Date.now()+e.retryMs);
+    if(accountPaused&&e.retryMs>0)await coolYingmanAccount(options.runtime,client.credentialRef,Date.now()+e.retryMs,job.provider);
     if(!options.submitOnly)await capacity(root,options.runtime,job.operationId,plan.concurrency,'release');
     return {state:'done',accountPauseWithoutTime:accountPaused&&e.accountPauseWithoutTime};
   }
-  try{await receipt(root,job,taskId,undefined,ym?'create':undefined);}
+  const observed=job.provider==='nzt'?{rawStatus:job.rawStatus,status:job.rawStatus==='succeeded'?'generated' as const:job.rawStatus==='processing'?'running' as const:'queued' as const}:undefined;
+  try{await receipt(root,job,taskId,observed,ym?'create':undefined);}
   catch(error){
     if(!isCode(error,'SEED_CONTRACT'))throw error;
     job.status='submit_unknown';job.lastError=publicError(error);await save(root,job);
@@ -213,14 +232,14 @@ async function observe(root:string,plan:SeedPlan,job:State,client:SeedClient,opt
     process.stderr.write(job.episodeId+'/'+job.segmentId+' 已等待 40 分钟，按原任务号继续查询。\n');
   }
   if((job.nextPollAt??0)>now)return {state:'poll',delay:job.nextPollAt!-now};
-  const interval=options.pollIntervalMs??10000;
+  const interval=plan.model===NZT?Math.max(5000,Math.min(10000,options.pollIntervalMs??10000)):options.pollIntervalMs??10000;
   let next=interval;
   try{
-    const result=client instanceof YingmanClient?
+    const result=client instanceof YingmanClient||client instanceof NztClient?
       await queryOriginal(root,client,job):
       await client.query(job.taskId!,plan.model);
     applyObservation(job,result);
-    if(isYingman(plan.model)){
+    if(isStoryVideo(plan.model)){
       delete job.queryFailures;
       if(job.status==='generated')job.completedAt??=new Date(now).toISOString();
     }
@@ -230,7 +249,7 @@ async function observe(root:string,plan:SeedPlan,job:State,client:SeedClient,opt
     await save(root,job);
     await capacity(root,options.runtime,job.operationId,plan.concurrency,'release');
     if(e instanceof ApiError)next=Math.max(interval,e.retryMs);
-    if(isYingman(plan.model)){
+    if(isStoryVideo(plan.model)){
       job.queryFailures=(job.queryFailures??0)+1;
       next=Math.max(next,Math.min(60000,interval*2**Math.min(job.queryFailures,4)));
       job.nextPollAt=Date.now()+next;await save(root,job);
@@ -258,21 +277,25 @@ async function originalEntry(root:string,job:State,allowReview=false){
   const account=await seedPath(root,'accounts/'+job.planId+'.json');
   if(await exists(account)){
     const grant=await readJson(account) as {credentialRef?:string;scopeHash?:string;route?:string;provider?:string};
-    if(grant?.credentialRef!==job.credentialRef||grant.scopeHash!==job.planHash||grant.route!==job.route||grant.provider!=='yingman')
+    if(grant?.credentialRef!==job.credentialRef||grant.scopeHash!==job.planHash||grant.route!==job.route||grant.provider!==job.provider)
       fail('CREDENTIAL_CHANGED','原批次的账号或受理范围不符。');
   }
-  const task=await seedPath(root,'tasks/'+canonicalSha256([job.credentialRef,job.taskId])+'.json');
+  if(job.provider==='nzt'&&(!job.dispatch||!await exists(account)||!await savedAcceptance(root,job)))
+    fail('SEED_STATE','缺少 TT 原账号、发单记录或受理回执。');
+  const task=await taskIndex(root,job,job.taskId!);
   if(!job.taskId||!job.credentialRef||!await exists(task)||await readJson(task)!==job.operationId)
     fail('SEED_STATE','无法核实此操作的原任务号和账号。');
   return item;
 }
-async function queryOriginal(root:string,client:YingmanClient,job:State){
+async function queryOriginal(root:string,client:YingmanClient|NztClient,job:State){
   const item=await originalEntry(root,job);
   if(job.credentialRef!==client.credentialRef)fail('CREDENTIAL_CHANGED','请使用原单账号。');
+  if(client instanceof NztClient)return client.query(job.taskId!,job.model);
   return client.query(job.taskId!,job.model,false,item.request,job,item.bindings);
 }
 function materialNotes(job:State){
-  if(job.provider!=='yingman'||job.status!=='downloaded')return [];
+  if(!isStoryVideo(job.model)||job.status!=='downloaded')return [];
+  if(job.provider==='nzt')return [...(job.mediaNotes??[]),...(job.dispatch&&JSON.parse(job.dispatch.body).media?['TT 未回显完整素材清单和宽高，仅核实实发内容与受理。']:[])];
   const notes=[...(job.mediaNotes??[])];
   if(job.materialCheck?.result!=='matched'||job.echoConflict)
     notes.push(job.materialCheck?.summary??(job.echoConflict?'原素材回执存在冲突。':'历史素材回执未核实。'));
@@ -283,7 +306,7 @@ async function delivery(root:string,job?:State,problem?:State['lastError']){
   const saved=job?.status==='downloaded'?job.output:undefined;
   const legacy=job&&(job.archive||inReview(job));
   return {issue,output:saved&&!issue&&!legacy?{...saved,absolutePath:await projectPath(root,saved.path)}:undefined,
-    ...(job?.provider==='yingman'?{materialCheck:job.materialCheck,notes:materialNotes(job),
+    ...(job&&isStoryVideo(job.model)?{materialCheck:job.materialCheck,notes:materialNotes(job),
       ...(saved&&legacy&&!problem?{reviewPath:await projectPath(root,saved.path),reviewHash:saved.sha256}:{} )}:{})};
 }
 function submissionLabel(status:string,taskId?:string,code?:string){
@@ -297,13 +320,13 @@ export async function localYingmanStatus(root:string,job:State){
   const item=job.taskId?await originalEntry(root,job,true):frozenItem(await readPlan(root,job.planId),job);
   const review=await unverifiedYingmanTask(root,job);
   if(!review&&job.status==='downloaded'&&!job.archive)await reconcileOutput(root,job,true);
-  const {archive,output,...publicJob}=job;
+  const {archive,output,dispatch,...publicJob}=job;
   return {...publicJob,...yingmanSummary(item,job.model),status:review?'ownership_review':job.status,submission:review?'原片归属待核对':submissionLabel(job.status,job.taskId,job.lastError?.code),
     ...await delivery(root,job,review?ownershipIssue:undefined)};
 }
 function verifier(plan:SeedPlan,request:Request,verifyAudio:boolean,job:State){
   return async(file:string,output:NonNullable<State['output']>)=>{
-    const ym=isYingman(plan.model),audio=verifyAudio||request.requireAudio;
+    const ym=isStoryVideo(plan.model),audio=verifyAudio||request.requireAudio;
     if(!ym&&Math.min(output.width,output.height)!==Number(resolution(plan.model).slice(0,-1)))fail('VIDEO_RESOLUTION','Output resolution differs from the selected model.');
     let hasAudio=false;
     const result=await verifyAv(file,output,undefined,!ym&&audio,present=>{hasAudio=present;});
@@ -338,7 +361,7 @@ async function collect(root:string,plan:SeedPlan,job:State,request:Request,clien
     try{output=await download(account.content(job.taskId!));}
     catch(error){
       if(!isCode(error,'DOWNLOAD_FAILED'))throw error;
-      if(isYingman(plan.model))throw error;
+      if(isStoryVideo(plan.model))throw error;
       const observed=await account.query(job.taskId!,plan.model);
       if(observed.status!=='completed'||!observed.url)throw error;
       output=await download(observed.url);
@@ -372,7 +395,7 @@ export async function recoverYingmanHistory(root:string,original:State,waitMs?:n
   const lease=await lockRequests(root,[original.requestHash],waitMs);
   try{
     const job=await seedOperation(root,original.operationId);
-    if(!job||job.provider!=='yingman'||job.requestHash!==original.requestHash)fail('SEED_STATE','萤漫操作归属不符。');
+    if(!job||job.provider!==original.provider||!isStoryVideo(job.model)||job.requestHash!==original.requestHash)fail('SEED_STATE','视频操作归属不符。');
     const plan=await readPlan(root,job.planId),item=frozenItem(plan,job);
     await batchAuthorized(root,plan,false); // Validates the real root when a frozen submission grant exists.
     const bound=await batchAttempt(root,plan,item);
@@ -400,18 +423,18 @@ export async function recoverSubmissionRecord(root:string,job:State){
 // The collection entry holds only an original operation. It never enters the batch scheduler.
 export async function collectYingmanOperation(root:string,id:string,wait:boolean,runtime?:string,first=true){
   const original=await seedOperation(root,id);
-  if(original?.provider!=='yingman')fail('SEED_STATE','找不到原萤漫操作。');
+  if(!original||!isStoryVideo(original.model))fail('SEED_STATE','找不到原视频操作。');
   const lease=await lockRequests(root,[original.requestHash]);
   try{
     const job=await interrupted(root,(await seedOperation(root,id))!);
     const plan=await readPlan(root,job.planId),item=frozenItem(plan,job);
-    let client:YingmanClient|undefined,nextCheckAt:number|undefined;
+    let client:YingmanClient|NztClient|undefined,nextCheckAt:number|undefined;
     if(await unverifiedYingmanTask(root,job))
       return {...yingmanSummary(item,job.model),operationId:id,batchId:job.planId,taskId:job.taskId,status:'ownership_review' as const,nextCheckAt,...await delivery(root,job,ownershipIssue)};
     if(job.taskId)await originalEntry(root,job);
     if(job.status==='downloaded')await useYingmanFile(root,plan,job,item.request!,false);
     if(accepted(job)){
-      client=await YingmanClient.configured();
+      client=await directClient(job.model);
       if(client.credentialRef!==job.credentialRef)fail('CREDENTIAL_CHANGED','请使用原单账号。');
       if(first)delete job.nextPollAt;
       const result=await observe(root,plan,job,client,{confirm:false,verifyAv:false,runtime});
@@ -448,16 +471,17 @@ export async function runSeedance(root:string,options:Options){
   const plan=options.batch?await readPlan(root,options.batch):await prepare(root,parse(Model,options.model),limit,options);
   if((options.model&&plan.model!==options.model)||(options.expectScope&&options.expectScope!==plan.scopeHash)||
     (options.batch&&options.concurrency&&options.concurrency!==plan.concurrency))fail('VIDEO_SCOPE_CHANGED','Requested settings differ from frozen Seedance scope.');
-  const ym=isYingman(plan.model);
+  const ym=isStoryVideo(plan.model);
   if(plan.model===YM_LEGACY&&plan.route==='auto'&&options.confirm&&!options.operation)
     fail('YINGMAN_LEGACY_SCOPE','旧型号不能续发或重试。已受理的段按原单取回，未发段请重新点名。');
-  if(options.submitOnly&&(!ym||plan.route!=='auto'||!options.confirm||!options.batch||
+  if(plan.model===NZT&&options.confirm&&!options.operation&&!options.submitOnly)fail('GENERATION_NOT_AUTHORIZED','TT 需要冻结范围和提交即返回模式。');
+  if(options.submitOnly&&(!ym||plan.model!==NZT&&plan.route!=='auto'||!options.confirm||!options.batch||
     options.expectScope!==plan.scopeHash||options.operation||options.observeOnly))
-    fail('GENERATION_NOT_AUTHORIZED','提交模式需要萤漫自动选线的冻结批次、匹配范围及当次授权。');
+    fail('GENERATION_NOT_AUTHORIZED','提交模式需要有效冻结批次、匹配范围及当次授权。');
   if(options.continueSubmission&&(!options.submitOnly||options.retryOf))fail('GENERATION_NOT_AUTHORIZED','续发仅可处理原授权批次。');
   if(options.submitOnly&&!options.retryOf&&!await batchAuthorized(root,plan,!options.continueSubmission))
     fail('GENERATION_NOT_AUTHORIZED','此批只有预览，未保存提交授权。');
-  if(ym&&plan.concurrency!==1)fail('YINGMAN_CAPACITY','萤漫同账号只支持一个生成名额。');
+  if(ym&&plan.concurrency!==1)fail('YINGMAN_CAPACITY','同账号一次只提交一个分镜。');
   const selected=options.operation||options.retryOf?await seedOperation(root,(options.operation??options.retryOf)!):undefined;
   if((options.operation||options.retryOf)&&(!selected||selected.planId!==plan.batchId||!plan.items.some(i=>i.requestHash===selected.requestHash)))
     fail('BATCH_SCOPE','Use the original operation and the batch which created it.');
@@ -472,7 +496,7 @@ export async function runSeedance(root:string,options:Options){
   let pending=scope.filter(item=>item.request);
   let stopCreating=false,pauseNotice:string|undefined;
   const submitted=new Set<string>();
-  const pointer=options.deliveryRoot?await projectPath(options.deliveryRoot,'yingman-'+plan.batchId+'.json'):undefined;
+  const pointer=options.deliveryRoot?await projectPath(options.deliveryRoot,plan.provider+'-'+plan.batchId+'.json'):undefined;
   type PointerRow=Pick<State,'episodeId'|'segmentId'> & {operationId?:string;taskId?:string;submission:string};
   const handedOff=new Map<string,PointerRow>();
   const writePointer=async(rows:PointerRow[])=>{if(pointer)await writeJson(pointer,{root,projectId:plan.projectId,batchId:plan.batchId,scopeHash:plan.scopeHash,segments:rows});};
@@ -573,7 +597,7 @@ export async function runSeedance(root:string,options:Options){
           else {
             if(!job.archive)await reconcileOutput(root,job,true);
             if(options.recheck==='status'){
-              const original=await YingmanClient.configured();
+              const original=await directClient(job.model);
               const seen=await queryOriginal(root,original,job);
               if(seen.status!=='completed')fail('SEED_CONTRACT','已下载原单返回了不同终态。');
               await save(root,job);
@@ -618,7 +642,7 @@ export async function runSeedance(root:string,options:Options){
         await batchAttempt(root,activePlan,item,job);
         if(job.retryAfterAt&&job.retryAfterAt>Date.now())return {state:'capacity',retryAt:job.retryAfterAt};
         if(options.submitOnly){
-          const claim=await claimYingmanPost(root,options.runtime,job.operationId,client.credentialRef);
+          const claim=await claimYingmanPost(root,options.runtime,job.operationId,client.credentialRef,job.provider);
           if(!claim.claimed)return {state:'capacity',retryAt:claim.retryAt};
         }else if(!await capacity(root,options.runtime,job.operationId,plan.concurrency,'claim'))return {state:'capacity'};
         try{
@@ -694,6 +718,9 @@ export async function runSeedance(root:string,options:Options){
         else delay=Math.min(delay,result.delay??0);
       }catch(error){
         const issue=publicError(error);problems.set(key,issue);
+        if(options.submitOnly&&plan.model===NZT&&['NZT_PAUSED','NZT_BALANCE','NZT_MODEL','API_KEY_MISSING','API_KEY_INVALID'].includes(issue.code)){
+          stopCreating=true;pauseNotice=issue.message;continue;
+        }
         if(options.submitOnly&&['SEED_STATE','BATCH_TAMPERED','CREDENTIAL_CHANGED','LOCK_LOST','INVALID_JSON','LOCAL_ERROR'].includes(issue.code)){
           pending=[];break;
         }
@@ -726,29 +753,30 @@ export async function runSeedance(root:string,options:Options){
     const paused=pauseNotice&&(!job||job.status==='prepared')?{code:'ACCOUNT_PAUSED',message:pauseNotice}:undefined;
     const {issue,output,...review}=await delivery(root,job,problems.get(item.requestHash)??item.issue??paused);
     const status=problems.has(item.requestHash)||item.issue?'blocked':job?.status??'prepared';
-    return {order,...(ym?{...yingmanSummary(item,plan.model),request:item.request,bindings:item.bindings,...review,submission:submissionLabel(status,job?.taskId,issue?.code)}:{}),
+    return {order,provider:plan.provider,version:job?.generation?.sequence,cost:job?.cost,...(ym?{...yingmanSummary(item,plan.model),request:item.request,bindings:item.bindings,...review,submission:submissionLabel(status,job?.taskId,issue?.code)}:{}),
       episodeId:item.episodeId,segmentId:item.segmentId,model:plan.model,status,
       operationId:job?.operationId,operationBatchId:job?.planId,requestHash:job?.requestHash,historicalSentPrompt:view?.historicalPrompt,retryOf:job?.retryOf,successorId:job?.successorId,taskId:job?.taskId,acceptedAt:job?.submittedAt,firstWindowReported:job?.firstWindowReported,output,issue};
   }));
   if(options.submitOnly){
     const rows=segments.map((s,i)=>{
       const sent=submitted.has(scope[i]!.requestHash);
-      const submission=sent?'已受理':submissionLabel(s.status,s.taskId,s.issue?.code);
+      const submission=sent?'已受理':plan.model===NZT&&s.taskId?'受理待查':submissionLabel(s.status,s.taskId,s.issue?.code);
       const issue=s.issue??(submission==='未提交'?{code:resumeAt?'ACCOUNT_COOLDOWN':'WAITING_SUBMISSION',
         message:resumeAt?'原账号冷却至 '+new Date(resumeAt).toISOString():'本轮尚未取得提交名额。'}:undefined);
-      return {...s,submission,issue};
+      return {...s,submission,issue,next:submission==='已受理'?'按原单取回':submission==='受理待查'?'先核对原回执，禁止重发':submission==='拒收'?'修正后明确重试':'检查缺项后续发'};
     });
     const state=submitted.size===scope.length?'submitted':'partial';
-    const held=options.continueSubmission?(await (await import('../yingman/collection.js')).submissionAttempts(root,plan)).held:undefined;
-    const data={provider:'yingman',route:plan.route,model:plan.model,billing:yingmanBilling(plan.model),root,projectId:plan.projectId,batchId:plan.batchId,scopeHash:plan.scopeHash,held,
+    // The verified receipts already cover every slot. Do not rescan the full story after the last TT receipt.
+    const held=options.continueSubmission&&plan.model===NZT&&state==='submitted'?[]:options.continueSubmission?(await (await import('../yingman/collection.js')).submissionAttempts(root,plan)).held:undefined;
+    const data={provider:plan.provider,route:plan.route,model:plan.model,billing:videoBilling(plan.model),root,projectId:plan.projectId,batchId:plan.batchId,scopeHash:plan.scopeHash,held,
       state,status:state,total:scope.length,accepted:submitted.size,pauseNotice,...(state==='partial'&&resumeAt?{retryAfterAt:new Date(resumeAt).toISOString()}:{}),
-      counts:Object.fromEntries(['已受理','未提交','拒收','受理待查','原单状态待核实'].map(k=>[k,rows.filter(r=>r.submission===k).length])),segments:rows};
+      counts:Object.fromEntries(['已受理','未提交','拒收','受理待查',...(plan.model===NZT?[]:['原单状态待核实'])].map(k=>[k,rows.filter(r=>r.submission===k).length])),segments:rows};
     if(pointer)await writePointer(rows.map(({episodeId,segmentId,operationId,taskId,submission})=>({episodeId,segmentId,operationId,taskId,submission})));
     return {exitCode:state==='submitted'?0:2,data};
   }
   const done=segments.every(s=>s.output),blocked=segments.some(s=>s.issue);
   const state=done?'complete':options.confirm||blocked?'partial':'prepared';
-  return {exitCode:state==='partial'?2:0,data:{provider:ym?'yingman':'yiciyuang',...(ym?{billing:yingmanBilling(plan.model),route:plan.route,routeLabel:plan.route==='auto'?'平台自动选线':'历史圆-BD 授权'}:{}),model:plan.model,batchId:plan.batchId,scopeHash:plan.scopeHash,state,status:state,segments}};
+  return {exitCode:state==='partial'?2:0,data:{provider:plan.provider??'yiciyuang',...(ym?{billing:videoBilling(plan.model),route:plan.route,routeLabel:plan.model===NZT?undefined:plan.route==='auto'?'平台自动选线':'历史圆-BD 授权'}:{}),model:plan.model,batchId:plan.batchId,scopeHash:plan.scopeHash,state,status:state,segments}};
 }
 
 export async function attachSeedTask(root:string,original:State,value:string,confirm:boolean,runtime?:string){
@@ -760,6 +788,7 @@ export async function attachSeedTask(root:string,original:State,value:string,con
   const lease=await lockRequests(root,pair?[pair.current.requestHash,pair.legacy.requestHash]:[item.requestHash]);
   try{
     const job=await seedOperation(root,original.operationId);
+    if(job?.provider==='nzt')fail('SEED_STATE','请按原 TT 受理回执恢复，不能用候选任务号替代。');
     if(job?.provider==='yingman')await restoreYingmanAttempt(root,job);
     const previous=job?.provider==='yingman'?(job.taskId??(await savedAcceptance(root,job))?.identity.taskId):undefined;
     if(previous&&previous!==id)fail('YINGMAN_TASK_CONFLICT','原回执任务号 '+previous+' 与本次确认号 '+id+' 冲突。保留原回执及文件。');
@@ -775,10 +804,10 @@ export async function attachSeedTask(root:string,original:State,value:string,con
     }
     const seen=client instanceof YingmanClient?await client.query(id,plan.model,true,frozenItem(plan,job).request,job,item.bindings):await client.query(id,plan.model,true);
     if(previous&&job.status==='downloaded'&&seen.status!=='completed')fail('YINGMAN_TASK_CONFLICT','已有原片与平台当前任务状态冲突。');
-    if(isYingman(plan.model)&&seen.status==='completed')job.completedAt??=new Date(Date.now()).toISOString();
+    if(isStoryVideo(plan.model)&&seen.status==='completed')job.completedAt??=new Date(Date.now()).toISOString();
     const observed={...job};
     applyObservation(observed,seen);
-    await receipt(root,job,id,observed,isYingman(plan.model)?'confirmed':undefined);
+    await receipt(root,job,id,observed,isStoryVideo(plan.model)?'confirmed':undefined);
     await capacity(root,runtime,job.operationId,plan.concurrency,accepted(job)?'restore':'release');
     if(previous)return {operationId:job.operationId,taskId:id,batchId:plan.batchId};
     let successor=job.successorId?await seedOperation(root,job.successorId):await stateFor(root,plan,item);

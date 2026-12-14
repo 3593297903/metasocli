@@ -5,7 +5,7 @@ description: 显式使用 $yingman2.5sd 时，从完整剧本准备萤漫 Seedan
 
 读取[项目技能正文](<../../../skills/yingman2/SKILL.md>)，按正文整理剧本、准备素材并交付逐集分镜清单。
 
-<!-- metasocli-prep-sha256 540f7db2d3559b49a2ab2b67231f536360a7c132632a7172892e9b724c7ba4a8 -->
+<!-- metasocli-prep-sha256 0eec5aa3e3675354ef1678d19a4f08a7e4b2ba548e64d12cf6ca4a9a6055ca81 -->
 安装根见[本包 package.json](<../../../package.json>) 所在目录。
 
 # 萤漫 Seedance 2.5 剧本准备
@@ -18,7 +18,7 @@ description: 显式使用 $yingman2.5sd 时，从完整剧本准备萤漫 Seedan
 
 按[萤漫操作约定](<../../../docs/YINGMAN.md>)处理同一故事后续的中文原话。已有故事复用原分镜和登记素材。明确要求全部资产图时使用同一脚本的 assets 意图，已有 images prepare 记录传 preparation，随后用 images collect 收本次准备结果。仅准备或预览不会创建视频。
 
-用户明确要求生成哪集哪段时，将原话交给同一脚本。按次 `$ym2.5sd720p9:16` 用 ym2，按秒 `$ym2.5sd720p9:16:s` 用 ym2s。单独选型后把返回的 prior 原样传给同故事下一轮。无选型依据时沿用 ym2。脚本按冻结顺序发送，最后一段受理即返回。取回时传 collect，每段默认交付最新版，其他未取版本随片提醒。点名“第二版”时取该版，明确“等完成再取”时持续等待。
+用户明确要求生成哪集哪段时，将原话交给同一脚本。按次 `$ym2.5sd720p9:16` 用 ym2，按秒 `$ym2.5sd720p9:16:s` 用 ym2s。TT 按条 `$nzt2.5tt720p9:16(350)` 用 nzt2，固定 sd-2.5-fullblood，720p 竖屏，原目标 5–30 秒，30 图、10 音频、10 视频。保留口令括号和原话，选型失败禁止改投。单独选型后把返回的 prior 原样传给同故事下一轮。无选型依据时沿用 ym2。脚本按冻结顺序发送，最后一段受理即返回。取回时传 collect，统一按原平台、账号与操作号取回，每段默认交付最新版，其他未取版本随片提醒。点名“第二版”时取该版，明确“等完成再取”时持续等待。
 
 ## 保留原文并为 2.5 分镜
 
@@ -37,4 +37,4 @@ description: 显式使用 $yingman2.5sd 时，从完整剧本准备萤漫 Seedan
 
 ## 交付给视频执行入口
 
-逐集运行 `node <安装根>/dist/cli/main.js yingman checklist --root <story> --episode <id>`，返回各集段的目标及实发秒数、画幅、有序素材 ID、文件 SHA-256、缺项及可选型号 `eligibleModels`。有 `perRequestIssue` 时逐段说明按次超限原因。用户随后可以直接说“生成第一集第一段视频”或“取回第一集第一段和第十六集第三段”。回执按段报告，成片保存在真实故事根。交付目录另有指定时，将该绝对路径作为 deliveryRoot 传入提交脚本。
+逐集运行 `node <安装根>/dist/cli/main.js yingman checklist --root <story> --episode <id>`，返回各集段的目标及实发秒数、画幅、有序素材 ID、文件 SHA-256、缺项及可选型号 `eligibleModels`。另看 `nztEligibility` 的 TT 本地缺项和账号待确认状态。有 `perRequestIssue` 时逐段说明按次超限原因。用户随后可以直接说“生成第一集第一段视频”或“取回第一集第一段和第十六集第三段”。回执按段报告，成片保存在真实故事根。交付目录另有指定时，将该绝对路径作为 deliveryRoot 传入提交脚本。

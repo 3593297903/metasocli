@@ -9,15 +9,18 @@ import { sha256Hex } from '../storage/canonical.js';
 import { fail, isCode } from '../core/errors.js';
 import { publicHttps } from '../metaso/transport.js';
 
+export const NZT='sd-2.5-fullblood';
 export const YM = 'seedance-2.5-max';
 export const YM_LEGACY = 'seedance-2.5-special1';
 export const YM_SECONDS = 'guan-seedance-2.5';
 export type YingmanModel = typeof YM | typeof YM_SECONDS | typeof YM_LEGACY;
 export const isYingman = (model:unknown):model is YingmanModel => model===YM || model===YM_SECONDS || model===YM_LEGACY;
 export const yingmanBilling = (model:Model) => model===YM_SECONDS?'per_second':'per_request';
+export const isStoryVideo=(model:unknown):model is YingmanModel|typeof NZT=>model===NZT||isYingman(model);
+export const videoBilling=(model:Model)=>model===NZT?'per_task':yingmanBilling(model);
 export const minimumSeconds = (model:Model) => model===YM_SECONDS?4:5;
 export const Model = z.enum([
-  YM, YM_SECONDS, YM_LEGACY,
+  YM, YM_SECONDS, YM_LEGACY, NZT,
   'seedance-2.5-i30-a10-v10-noface-v2-480p',
   'seedance-2.5-i30-a10-v10-noface-v2-720p',
   // Frozen plans and receipts keep the provider model used for their original submission.
@@ -32,7 +35,7 @@ const PreparedInputs = z.object({
   ratio: z.enum(['16:9','9:16','4:3','3:4','1:1']), requireAudio: z.boolean(), assets:z.array(SeedAsset),
 }).strict();
 export const Request = PreparedInputs.extend({model:Model}).refine(r=>r.duration>=minimumSeconds(r.model)&&
-  (!isYingman(r.model)||r.targetDuration>=minimumSeconds(r.model)&&Math.ceil(r.targetDuration)===r.duration));
+  (!isStoryVideo(r.model)||r.targetDuration>=minimumSeconds(r.model)&&Math.ceil(r.targetDuration)===r.duration));
 export type Request = z.infer<typeof Request>;
 // The story and historical receipts keep the wider reference limits.
 const maxReferences = [
@@ -55,6 +58,7 @@ export function orderedBindings(story:Story, segment:StorySegment):Binding[] {
     const media=registered?.media;
     const parsed=media && SeedAsset.safeParse({role,path:media.path,mime:media.mime,sha256:media.sha256,url:media.url});
     if (!media) bindings.push({role,assetId});
+    else if(media.mime==='image/webp')bindings.push({role,assetId,problem:'WEBP 暂不支持，请为 '+assetId+' 登记 JPEG 或 PNG。'});
     else if (!parsed?.success || (registered?.recipe.kind==='first_frame')!==(role==='first_frame'))
       bindings.push({role,assetId,problem:'Unsupported format or mismatched role for '+assetId});
     else bindings.push({role,assetId,asset:parsed.data});
@@ -68,7 +72,7 @@ export function orderedBindings(story:Story, segment:StorySegment):Binding[] {
   return bindings;
 }
 
-export function prepareInputs(story:Story, s:StorySegment, ym?:YingmanModel) {
+export function prepareInputs(story:Story, s:StorySegment, ym?:YingmanModel|typeof NZT) {
   const target=s.targetDurationSeconds??s.duration;
   const minimum=ym?minimumSeconds(ym):5;
   if(ym&&(target<minimum||target>30||Math.ceil(target)!==s.duration))
@@ -82,6 +86,7 @@ export function prepareInputs(story:Story, s:StorySegment, ym?:YingmanModel) {
     if(binding.problem)fail('ASSET_ROLE',binding.problem);
     if(!binding.asset)fail('MISSING_ASSET','Missing registered asset '+binding.assetId+' for '+s.id);
     const {url,...local}=binding.asset;
+    if(ym===NZT&&assets.some(a=>a.role===local.role&&a.sha256===local.sha256))fail('ASSET_ROLE','重复绑定 '+local.path);
     assets.push(ym?local:binding.asset);
     if(binding.role==='reference_image')imageOrdinal++;
     if(binding.assetId) labels.set(binding.assetId,binding.role==='first_frame'?'首帧图片':binding.role==='reference_audio'?(ym?'@音频1':'参考音频1'):'@图'+imageOrdinal);
@@ -110,7 +115,23 @@ export function prepareInputs(story:Story, s:StorySegment, ym?:YingmanModel) {
   let prompt=template.replace(/\{\{ref:([^{}]+)\}\}/gu,(_m,id:string)=>labels.get(id)??fail('UNKNOWN_REFERENCE','Unbound asset in '+s.id))
     .replace(/^(\s*(?:素材绑定|图片绑定|参考图序|图序)[：:][ \t]*)((?:参考图[1-9]\d*[ \t、,，]*)+)$/gmu,
       (_line,header:string,list:string)=>header+list.replace(/参考图(\d+)/gu,'@图$1'));
-  if(ym) {
+  if(ym===NZT){
+    if((s.seedance?.ratio??s.parameters.ratio)!=='9:16')fail('NZT_RATIO',s.id+' TT 仅支持 9:16。');
+    if(counts.first_frame||counts.last_frame||/(?:严格|强制|必须).{0,6}(?:首帧|尾帧)/u.test(prompt))
+      fail('NZT_FRAMES',s.id+' TT 仅支持普通参考，不能替代强制首尾帧。');
+    if(/@(?:图(?:片)?|音频|视频)(?:\s+\d+|[０-９]+)|@(?:参考(?:图|音频|视频)|video)\d+/iu.test(prompt))
+      fail('SEED_REFERENCE',s.id+' 请使用连续编号的 @图片N、@音频N 或 @视频N。');
+    prompt=prompt.replace(/@图片(?=\d)/gu,'@图')
+      .replace(/^([ \t]*(?:音频绑定|视频绑定|音序|视频序)[：:][ \t]*)((?:参考(?:音频|视频)\d+[ \t、,，]*)+)$/gmu,
+        (_,header:string,list:string)=>header+list.replace(/参考(音频|视频)(\d+)/gu,'@$1$2'));
+    for(const [kind,count] of [['图',pictures],['音频',counts.reference_audio],['视频',counts.reference_video]] as const){
+      const tags=[...prompt.matchAll(new RegExp('@'+kind+'(\\d+)','gu'))].map(m=>m[1]);
+      const required=Array.from({length:count},(_,i)=>String(i+1));
+      if(!tags.length&&count)prompt+='\n'+kind+'序：'+required.map(n=>'@'+kind+n).join('、');
+      else if(tags.some(n=>!required.includes(n!))||required.some(n=>!tags.includes(n)))
+        fail('SEED_REFERENCE',s.id+' '+kind+'序号与绑定不符。');
+    }
+  }else if(ym) {
     if((s.seedance?.ratio??s.parameters.ratio)!=='9:16')fail('YINGMAN_RATIO',s.id+' 仅支持 9:16，未修改原构图。');
     if(counts.first_frame||counts.last_frame||/@(?:参考)?(?:视频|video)\s*\d+|(?:严格|强制|必须).{0,6}(?:首帧|尾帧)/iu.test(prompt))
       fail('YINGMAN_SEMANTICS','平台未确认视频编号或强制首尾帧语义。');
@@ -135,7 +156,7 @@ export function prepareInputs(story:Story, s:StorySegment, ym?:YingmanModel) {
     requireAudio:s.seedance?.requireAudio??assets.some(a=>a.role==='reference_audio'),assets});
 }
 export function planRequest(story:Story, s:StorySegment, model:Model):Request {
-  return {model,...prepareInputs(story,s,isYingman(model)?model:undefined)};
+  return {model,...prepareInputs(story,s,isStoryVideo(model)?model:undefined)};
 }
 
 /** File-backed blobs check changes again while fetch streams them. Hash the same snapshot before creating an order. */

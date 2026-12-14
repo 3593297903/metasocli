@@ -8,11 +8,11 @@ import {pathToFileURL} from 'node:url';
 const base=resolve(process.argv[2]??'.work/ymBD');
 await mkdir(base,{recursive:true});
 const work=await mkdtemp(join(base,'local-'));
-for(const name of ['package.json','dist','skills/ym2','skills/ym2s','skills/yingman2','scripts/seedance-skill.mjs','scripts/seedance-codex-skills.mjs','scripts/install-seedance-skills.mjs','scripts/connect-yingman-local.mjs'])
+for(const name of ['package.json','dist','skills/ym2','skills/ym2s','skills/nzt2','skills/yingman2','scripts/seedance-skill.mjs','scripts/seedance-codex-skills.mjs','scripts/install-seedance-skills.mjs','scripts/connect-yingman-local.mjs'])
  await cp(name,join(work,name),{recursive:true});
 const install=()=>spawnSync(process.execPath,['scripts/install-seedance-skills.mjs','--repo','--yingman'],{cwd:work,windowsHide:true});
 for(let i=0;i<2;i++)assert.equal(install().status,0);
-for(const id of ['ym2s','ym2','yingman2']){
+for(const id of ['ym2s','ym2','yingman2','nzt2']){
 const entry=join(work,'.agents','skills',id,'SKILL.md');
 const original=await readFile(entry,'utf8');
 await writeFile(entry,'local edits');
@@ -36,6 +36,6 @@ try{
  assert.ok(!(await readFile(file,'utf8')).includes(key));
  assert.ok(await loadYingmanApiKey({env:{}})===key);
  await assert.rejects(saveYingmanApiKey('replacement'),{code:'CREDENTIAL_EXISTS'});
- const result={work,install:true,skills:['ym2','ym2s','yingman2'],repeat:true,conflictPreserved:true,loopback:true,origin:true,dpapi:true,overwriteBlocked:true};
+ const result={work,install:true,skills:['ym2','ym2s','yingman2','nzt2'],repeat:true,conflictPreserved:true,loopback:true,origin:true,dpapi:true,overwriteBlocked:true};
  await writeFile(join(base,'local.json'),JSON.stringify(result));console.log(result);
 }finally{p.kill();}

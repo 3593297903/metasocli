@@ -11,17 +11,17 @@ import { canonicalSha256, sha256Hex } from '../storage/canonical.js';
 import { readJson, writeJson } from '../storage/io.js';
 import { exists, projectPath, pathIdentity, samePath } from '../storage/paths.js';
 import { waitLease, withProjectWrite, type Lease } from '../storage/locking.js';
-import { YM_LEGACY, isYingman, Model, Request, orderedBindings, planRequest } from './request.js';
+import { NZT, YM_LEGACY, isStoryVideo, isYingman, Model, Request, orderedBindings, planRequest } from './request.js';
 import { attempted, versionOrder } from '../yingman/versions.js';
 
 const issue=z.object({code:z.string(),message:z.string()});
 const binding=z.object({role:SeedAsset.shape.role,ordinal:z.number().int().positive(),sha256:Hash,assetId:Id.optional(),recipeHash:Hash.optional()}).strict();
 const entry=z.object({episodeId:Id,segmentId:Id,sourceSegment:SeedInputs.shape.sourceSegment,requestHash:Hash,request:Request.optional(),bindings:z.array(binding).optional(),issue:issue.optional()}).strict();
 const Route=z.enum(['auto','圆-BD']);
-const scope=z.object({provider:z.literal('yingman').optional(),route:Route.optional(),version:z.literal(1),projectId:z.uuid(),model:Model,concurrency:z.number().int().min(1).max(2),items:z.array(entry).min(1)}).strict();
+const scope=z.object({provider:z.enum(['yingman','nzt']).optional(),storyRoot:z.string().optional(),route:Route.optional(),version:z.literal(1),projectId:z.uuid(),model:Model,concurrency:z.number().int().min(1).max(2),items:z.array(entry).min(1)}).strict();
 const Plan=scope.extend({batchId:z.uuid(),scopeHash:Hash}).refine(p=>
   p.items.every(i=>!i.request||i.request.model===p.model) &&
-  (isYingman(p.model) ? p.provider==='yingman'&&!!p.route&&(p.model===YM_LEGACY||p.route==='auto') : !p.provider&&!p.route));
+  (p.model===NZT ? p.provider==='nzt'&&!!p.storyRoot&&!p.route : isYingman(p.model) ? p.provider==='yingman'&&!!p.route&&(p.model===YM_LEGACY||p.route==='auto') : !p.provider&&!p.route));
 export type SeedPlan=z.infer<typeof Plan>;
 export type Entry=z.infer<typeof entry>;
 const Correction=z.object({operationId:z.uuid(),planId:z.uuid(),requestHash:Hash,replacesPrepared:z.uuid().optional()}).strict();
@@ -35,7 +35,8 @@ const State=JobSchema.extend({
   createRejectionSource:z.literal('response').optional(),
   retryAfterAt:z.number().int().nonnegative().optional(),
   archive:z.object({identity:Hash,original:Output}).strict().optional(),
-  provider:z.enum(['yiciyuang','yingman']),route:Route.optional(), quotedPrice:z.number().optional(),uploads:z.array(z.object({durationMs:z.number().int().positive().optional(),bytes:z.number(),width:z.number().optional(),height:z.number().optional()})).optional(),echoConflict:z.boolean().optional(),completedAt:z.iso.datetime().optional(),queryFailures:z.number().optional(),model:Model,credentialRef:Hash.optional(),firstWindowReported:z.boolean().optional(),nextPollAt:z.number().optional(),successorId:z.uuid().optional(),correction:Correction.optional()}).refine(j=>isYingman(j.model) ? j.provider==='yingman' && !!j.route && (j.model===YM_LEGACY||j.route==='auto') && !j.correction : j.provider==='yiciyuang' && !j.route && !j.materialCheck && !j.archive);
+  dispatch:z.object({key:z.string(),bodyHash:Hash,body:z.string()}).strict().optional(),cost:z.number().optional(),
+  provider:z.enum(['yiciyuang','yingman','nzt']),route:Route.optional(), quotedPrice:z.number().optional(),uploads:z.array(z.object({durationMs:z.number().int().positive().optional(),bytes:z.number(),width:z.number().optional(),height:z.number().optional()})).optional(),echoConflict:z.boolean().optional(),completedAt:z.iso.datetime().optional(),queryFailures:z.number().optional(),model:Model,credentialRef:Hash.optional(),firstWindowReported:z.boolean().optional(),nextPollAt:z.number().optional(),successorId:z.uuid().optional(),correction:Correction.optional()}).refine(j=>j.model===NZT ? j.provider==='nzt'&&!j.route&&!j.archive&&!j.correction&&(!j.dispatch||j.dispatch.key==='nzt-'+j.operationId&&sha256Hex(j.dispatch.body)===j.dispatch.bodyHash) : isYingman(j.model) ? j.provider==='yingman' && !!j.route && (j.model===YM_LEGACY||j.route==='auto') && !j.correction : j.provider==='yiciyuang' && !j.route && !j.materialCheck && !j.archive);
 export type State=z.infer<typeof State>;
 export const seedPath=(root:string,rel:string)=>projectPath(root,'.metasocli/seedance/'+rel);
 // Legacy heads keep their original paths. Both routes still share the content lock.
@@ -62,7 +63,7 @@ export function currentRequest(story:Story,row:{episodeId:string;segmentId:strin
     return {role,ordinal,sha256:asset!.sha256,...(assetId?{assetId,recipeHash}:{})};
   });
   // Keep the existing request identity so upgraded clients can reuse receipts from older frozen plans.
-  return {request,bindings,requestHash:canonicalSha256({projectId:story.projectId,...row,request})};
+  return {request,bindings,requestHash:canonicalSha256({projectId:story.projectId,...row,request,...(model===NZT?{bindings,sourceSegment:segment.seedance?.sourceSegment}:{})})};
 }
 export async function prepare(root:string,model:Model,concurrency:number,input:{episodes?:string[];selection?:unknown}){
   return withProjectWrite(root,async()=>{
@@ -72,14 +73,14 @@ export async function prepare(root:string,model:Model,concurrency:number,input:{
     for(const {episodeId,segmentIds} of rows){
       const segments=story.episodes.find(e=>e.id===episodeId)!.segments.filter(s=>segmentIds.includes(s.id));
       let view:Story|undefined;
-      try{view=isYingman(model)?await originalLines(root,story,episodeId,segmentIds):story;}catch{/* isolate the affected segments below */}
+      try{view=isStoryVideo(model)?await originalLines(root,story,episodeId,segmentIds):story;}catch{/* isolate the affected segments below */}
       for(const {id:segmentId,seedance} of segments){
         const row={episodeId,segmentId};
-        try{items.push({...row,...(isYingman(model)&&seedance?.sourceSegment?{sourceSegment:seedance.sourceSegment}:{}),...currentRequest(view??await originalLines(root,story,episodeId,[segmentId]),row,model)});}
+        try{items.push({...row,...(isStoryVideo(model)&&seedance?.sourceSegment?{sourceSegment:seedance.sourceSegment}:{}),...currentRequest(view??await originalLines(root,story,episodeId,[segmentId]),row,model)});}
         catch(error){const issue=publicError(error);items.push({...row,issue,requestHash:canonicalSha256({projectId:story.projectId,...row,model,issue})});}
       }
     }
-    const body=scope.parse({...(isYingman(model)?{provider:'yingman',route:'auto'}:{}),version:1,projectId:story.projectId,model,concurrency,items});
+    const body=scope.parse({...(model===NZT?{provider:'nzt',storyRoot:pathIdentity(await realpath(root))}:isYingman(model)?{provider:'yingman',route:'auto'}:{}),version:1,projectId:story.projectId,model,concurrency,items});
     const scopeHash=canonicalSha256(body),index=await seedPath(root,'scopes/'+scopeHash+'.json');
     if(await exists(index))return readPlan(root,parse(z.uuid(),await readJson(index)),scopeHash);
     const plan={...body,scopeHash,batchId:randomUUID()};
@@ -91,7 +92,7 @@ export async function prepare(root:string,model:Model,concurrency:number,input:{
 export async function readPlan(root:string,id:string,expected?:string){
   const plan=parse(Plan,await readJson(await seedPath(root,'plans/'+parse(z.uuid(),id)+'.json')));
   const {scopeHash,batchId,...body}=plan;
-  if(batchId!==id||canonicalSha256(body)!==scopeHash||(expected&&expected!==scopeHash)||(await loadStory(root)).projectId!==plan.projectId||
+  if(plan.model===NZT&&plan.storyRoot!==pathIdentity(await realpath(root))||batchId!==id||canonicalSha256(body)!==scopeHash||(expected&&expected!==scopeHash)||(await loadStory(root)).projectId!==plan.projectId||
     await readJson(await seedPath(root,'scopes/'+scopeHash+'.json'))!==id)fail('BATCH_TAMPERED','Seedance frozen scope mismatch.');
   return plan;
 }
@@ -126,7 +127,7 @@ export function frozenItem(plan:SeedPlan,job:State) {
   const item=plan.items.find(i=>i.requestHash===job.requestHash && i.episodeId===job.episodeId && i.segmentId===job.segmentId);
   if(!item?.request || plan.projectId!==job.projectId || plan.route!==job.route || plan.model!==job.model || plan.batchId!==job.planId ||
      plan.scopeHash!==job.planHash || job.inputHash!==job.requestHash ||
-     canonicalSha256({projectId:plan.projectId,episodeId:item.episodeId,segmentId:item.segmentId,request:item.request})!==item.requestHash)
+     canonicalSha256({projectId:plan.projectId,episodeId:item.episodeId,segmentId:item.segmentId,request:item.request,...(plan.model===NZT?{bindings:item.bindings,sourceSegment:item.sourceSegment}:{})})!==item.requestHash)
     fail('SEED_STATE','Operation and frozen request disagree: '+job.operationId);
   return item;
 }
@@ -141,7 +142,7 @@ export async function lockRequests(root:string,hashes:string[],waitMs?:number) {
 }
 export async function batchAuthorized(root:string,plan:SeedPlan,grant:boolean) {
   const path=await seedPath(root,'authorizations/'+plan.batchId+'.json');
-  const scope={batchId:plan.batchId,scopeHash:plan.scopeHash,projectId:plan.projectId,...(plan.provider==='yingman'?{root:pathIdentity(await realpath(root))}:{}),
+  const scope={batchId:plan.batchId,scopeHash:plan.scopeHash,projectId:plan.projectId,...(plan.provider?{root:pathIdentity(await realpath(root))}:{}),
     segments:plan.items.map(({episodeId,segmentId,requestHash})=>({episodeId,segmentId,requestHash}))};
   if(await exists(path)) {
     if(canonicalSha256(await readJson(path))!==canonicalSha256(scope))fail('BATCH_SCOPE','Stored generation authorization differs from the frozen scope.');
@@ -179,7 +180,7 @@ export async function submissionChain(root:string,plan:SeedPlan,item:Entry,pin:S
   if(pin.retryOf)return conflict(pin.operationId);
   for(let parent=pin;parent.successorId;){
     const child=await seedOperation(root,parent.successorId);
-    if(!child||child.retryOf!==parent.operationId||child.provider!=='yingman'||!parent.credentialRef||
+    if(!child||child.retryOf!==parent.operationId||child.provider!==plan.provider||!parent.credentialRef||
        child.credentialRef!==parent.credentialRef||child.attempt!==parent.attempt+1||
        child.requestHash!==item.requestHash||child.planId!==plan.batchId)return conflict(parent.successorId);
     frozenItem(plan,child);
@@ -191,7 +192,7 @@ export async function submissionChain(root:string,plan:SeedPlan,item:Entry,pin:S
   if(last.retryOf&&last.status==='prepared'){
     if(head?.operationId!==last.operationId)return conflict(last.operationId);
     const file=await seedPath(root,'accounts/'+plan.batchId+'.json');
-    const grant={credentialRef:last.credentialRef,scopeHash:plan.scopeHash,provider:'yingman',route:plan.route};
+    const grant={credentialRef:last.credentialRef,scopeHash:plan.scopeHash,provider:plan.provider,route:plan.route};
     if(!await exists(file)||canonicalSha256(await readJson(file))!==canonicalSha256(grant))return conflict(last.operationId);
   }
   return {chain};
@@ -199,7 +200,7 @@ export async function submissionChain(root:string,plan:SeedPlan,item:Entry,pin:S
 export function unattemptedYingman(job:State){
   const localIssue=!job.lastError||['LOCK_BUSY','WAITING_CAPACITY','ACCOUNT_COOLDOWN','MISSING_ASSET','ASSET_CHANGED',
     'ASSET_TYPE','ASSET_ROLE','PLAN_STALE','YINGMAN_AUTHORIZATION'].includes(job.lastError.code);
-  return job.status==='prepared'&&!job.taskId&&!job.candidateTaskId&&!job.generation&&!job.submittedAt&&!job.rawStatus&&
+  return job.status==='prepared'&&!job.taskId&&!job.candidateTaskId&&!job.dispatch&&!job.generation&&!job.submittedAt&&!job.rawStatus&&
     !job.output&&!job.archive&&localIssue;
 }
 /** Delivery may reuse a separately authorized successor, while local history always reports the original. */
@@ -241,12 +242,20 @@ export async function fixedVersions(root:string,jobs:State[]){
   return withProjectWrite(root,()=>segmentVersions(root,jobs[0]!,jobs));
 }
 
-// This is the last local step before the Yingman POST. All callers share the durable latch.
-export async function markGenerating(root:string,job:State){
-  if(job.provider==='yingman'){
+// Operation identities never change. Only skip unrelated segments, always refresh matching states.
+export async function segmentOperation(root:string,name:string,row:Pick<Entry,'episodeId'|'segmentId'>,index?:Map<string,string>){
+  const tag=row.episodeId+'/'+row.segmentId;
+  if(index?.has(name)&&index.get(name)!==tag)return;
+  const job=await seedOperation(root,name.slice(0,-5));
+  if(job)index?.set(name,job.episodeId+'/'+job.segmentId);
+  return job;
+}
+// This is the last local step before the video POST. All callers share the durable latch.
+export async function markGenerating(root:string,job:State,index?:Map<string,string>){
+  if(isStoryVideo(job.model)){
     await withProjectWrite(root,async()=>{
       const original=await seedOperation(root,job.operationId);
-      if(!original||original.provider!=='yingman'||original.route!=='auto'||original.status!=='prepared'||
+      if(!original||original.provider!==job.provider||original.route!==job.route||job.provider==='yingman'&&original.route!=='auto'||job.provider==='nzt'&&!job.dispatch||original.status!=='prepared'||
          original.generation||original.taskId||original.submittedAt||original.successorId||
          original.episodeId!==job.episodeId||original.segmentId!==job.segmentId||original.model!==job.model||
          original.lastError?.code==='CREATE_RATE_LIMITED'||(await savedAcceptance(root,original))||
@@ -258,8 +267,8 @@ export async function markGenerating(root:string,job:State){
       const jobs:State[]=[];
       for(const name of await readdir(await seedPath(root,'operations'))){
         if(!name.endsWith('.json'))continue;
-        const other=await seedOperation(root,name.slice(0,-5));
-        if(other?.provider==='yingman'&&other.projectId===job.projectId&&other.episodeId===job.episodeId&&other.segmentId===job.segmentId&&attempted(other))jobs.push(other);
+        const other=await segmentOperation(root,name,job,index);
+        if(other&&isStoryVideo(other.model)&&other.projectId===job.projectId&&other.episodeId===job.episodeId&&other.segmentId===job.segmentId&&attempted(other))jobs.push(other);
       }
       const order=await segmentVersions(root,job,jobs);
       for(const n of Object.keys(order.slots))high=Math.max(high,Number(n));
@@ -280,11 +289,11 @@ export async function restoreYingmanAttempt(root:string,job:State){
   await restoreAcceptance(root,job);
   if(job.taskId)return;
   const error=job.lastError;
-  if(job.status==='prepared'&&job.generation&&error?.code!=='CREATE_RATE_LIMITED'){
+  if(job.status==='prepared'&&(job.generation||job.dispatch)&&error?.code!=='CREATE_RATE_LIMITED'){
     job.status='submit_unknown';job.lastError={code:'SUBMIT_UNKNOWN',message:'已保存发起序号，尚无可信受理回执。'};
     await save(root,job);return;
   }
-  if(!error)return;
+  if(!error||job.provider!=='yingman')return;
   const oldPrepared=job.status==='prepared'&&error.code==='CREATE_RATE_LIMITED';
   const oldFailed=job.status==='failed'&&/^Seedance HTTP 429\b/u.test(error.message)&&
     (error.code==='CREATE_REJECTED'||error.code==='YINGMAN_CREATE_REJECTED'&&job.createRejectionSource!=='response');
@@ -304,12 +313,13 @@ export async function save(root:string,job:State,replaceAttempt=false){
   await writeJson(path,parse(State,job));
 }
 type AcceptanceSource='create'|'confirmed';
+export const taskIndex=(root:string,job:State,id:string)=>seedPath(root,(job.provider==='nzt'?'nzt/':'')+'tasks/'+canonicalSha256([job.credentialRef,id])+'.json');
 export async function receipt(root:string,job:State,id:string,observed?:Pick<State,'status'|'rawStatus'|'lastError'>,source?:AcceptanceSource){
-  const link=await seedPath(root,'tasks/'+canonicalSha256([job.credentialRef,id])+'.json');
+  const link=await taskIndex(root,job,id);
   const keepDownloaded=source==='confirmed'&&job.status==='downloaded'&&!!job.output&&observed?.status==='generated';
   await withProjectWrite(root,async()=>{
     if(await exists(link)&&await readJson(link)!==job.operationId)fail('SEED_CONTRACT','Provider task already belongs to another operation.');
-    if(job.provider==='yingman'){
+    if(isStoryVideo(job.model)){
       const file=await seedPath(root,'accepted/'+job.operationId+'.json');
       const identity=acceptanceIdentity(job,id);
       const observation=observed&&{status:observed.status,rawStatus:observed.rawStatus,lastError:observed.lastError};
@@ -317,12 +327,13 @@ export async function receipt(root:string,job:State,id:string,observed?:Pick<Sta
         const prior=parse(Acceptance,await readJson(file));
         if((prior.model??YM_LEGACY)!==job.model||!samePath(prior.root,root)||canonicalSha256(prior.identity)!==canonicalSha256(identity))fail('SEED_STATE','原始受理回执与故事根或操作不符。');
         job.submittedAt=prior.submittedAt;
+        if(job.provider==='nzt')job.cost=prior.cost;
         if(source==='confirmed'){
           await writeJson(file,parse(Acceptance,{...prior,source,observed:observation}));
         }else observed=prior.observed;
       }else{
         job.submittedAt??=new Date(Date.now()).toISOString();
-        await writeJson(file,parse(Acceptance,{root:await realpath(root),model:job.model,identity,submittedAt:job.submittedAt,observed:observation,source}));
+        await writeJson(file,parse(Acceptance,{root:await realpath(root),model:job.model,cost:job.cost,identity,submittedAt:job.submittedAt,observed:observation,source}));
       }
     }
     await writeJson(link,job.operationId);
@@ -331,16 +342,17 @@ export async function receipt(root:string,job:State,id:string,observed?:Pick<Sta
   });
 }
 const Acceptance=z.object({
+  cost:z.number().optional(),
   model:Model.optional(), // Pre-upgrade receipts were always special1.
   root:z.string().min(1),
   identity:z.object({projectId:z.uuid(),episodeId:Id,segmentId:Id,planId:z.uuid(),planHash:Hash,
-    operationId:z.uuid(),requestHash:Hash,credentialRef:Hash,taskId:JobSchema.shape.taskId.unwrap()}).strict(),
+    operationId:z.uuid(),requestHash:Hash,credentialRef:Hash,dispatchHash:Hash.optional(),taskId:JobSchema.shape.taskId.unwrap()}).strict(),
   submittedAt:z.iso.datetime(),observed:JobSchema.pick({status:true,rawStatus:true,lastError:true}).optional(),
   source:z.enum(['create','confirmed']).optional()
 }).strict();
 const acceptanceIdentity=(job:State,taskId:string)=>({
   projectId:job.projectId,episodeId:job.episodeId,segmentId:job.segmentId,planId:job.planId,
-  planHash:job.planHash,operationId:job.operationId,requestHash:job.requestHash,credentialRef:job.credentialRef,taskId
+  planHash:job.planHash,operationId:job.operationId,requestHash:job.requestHash,credentialRef:job.credentialRef,...(job.provider==='nzt'?{dispatchHash:canonicalSha256(job.dispatch??null)}:{}),taskId
 });
 // Call under the original request lease. A hash or upload log cannot reconstruct a lost ID.
 export async function savedAcceptance(root:string,job:State){
@@ -364,7 +376,7 @@ export async function restoreAcceptance(root:string,job:State){
 }
 export function initial(plan:SeedPlan,row:Entry):State{
   const now=new Date().toISOString();
-  return {schemaVersion:1,...(isYingman(plan.model)?{provider:'yingman' as const,route:plan.route}:{provider:'yiciyuang' as const}),model:plan.model,operationId:randomUUID(),projectId:plan.projectId,planId:plan.batchId,
+  return {schemaVersion:1,...(plan.model===NZT?{provider:'nzt' as const}:isYingman(plan.model)?{provider:'yingman' as const,route:plan.route}:{provider:'yiciyuang' as const}),model:plan.model,operationId:randomUUID(),projectId:plan.projectId,planId:plan.batchId,
     planHash:plan.scopeHash,episodeId:row.episodeId,segmentId:row.segmentId,revision:0,inputHash:row.requestHash,requestHash:row.requestHash,
     attempt:1,status:'prepared',createdAt:now,updatedAt:now};
 }

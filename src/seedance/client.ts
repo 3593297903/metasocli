@@ -6,7 +6,7 @@ import { TaskId } from '../metaso/client.js';
 import { boundedBody, publicHttps, type Fetch } from '../metaso/transport.js';
 import { retryAfter } from '../metaso/client.js';
 import { sha256Hex } from '../storage/canonical.js';
-import { extension, field, isYingman, resolution, type Model, type Request } from './request.js';
+import { extension, field, isStoryVideo, resolution, type Model, type Request } from './request.js';
 import type { Entry } from './store.js';
 
 const origin='https://api.yiciyuang.com';
@@ -194,7 +194,7 @@ export class SeedClient {
     return data.data;
   }
   async create(model:Model, payload:ReturnType<typeof encodeRequest>){
-    if(isYingman(model))fail('SEED_CONTRACT','Wrong video provider.');
+    if(isStoryVideo(model))fail('SEED_CONTRACT','Wrong video provider.');
     const data=await this.call(endpoint,{method:'POST',body:payload.body,headers:{'Content-Type':payload.type}});
     const id=data.id??data.task_id;
     if(!id||(data.id&&data.task_id&&data.id!==data.task_id)||(data.model&&data.model!==model))

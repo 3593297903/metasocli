@@ -4,7 +4,8 @@ import { fail, publicError } from '../core/errors.js';
 import { seedCounts, type SeedRole } from '../contracts/story.js';
 import { originalLines } from '../yingman/source.js';
 import { checkedMultipart } from '../yingman/client.js';
-import { YM, YM_SECONDS, maxReferenceIssue, orderedBindings, prepareInputs, verifiedFile } from './request.js';
+import { checkFiles } from '../niuzhatian/media.js';
+import { NZT, YM, YM_SECONDS, maxReferenceIssue, orderedBindings, prepareInputs, verifiedFile } from './request.js';
 
 /** Local, model-independent review; no plan, credentials or generation side effects. */
 export async function seedChecklist(root:string, episodeId:string,ym=false,ids?:string[]) {
@@ -38,6 +39,15 @@ export async function seedChecklist(root:string, episodeId:string,ym=false,ids?:
       assets.push({role,ordinal,assetId,path:asset?.path,mime:asset?.mime,sha256:asset?.sha256,
         status:issue?(issue.code==='MISSING_ASSET'?'missing':'invalid'):'ready',issue});
     }
+    let nztEligibility;
+    if(ym){
+      try{
+        if(issues.length)fail('NZT_FILES',issues.map(i=>i.message).join(' '));
+        const input=prepareInputs(story,raw,NZT);
+        checkFiles(input,files);
+        nztEligibility={model:NZT,status:'ready',account:'待账号确认',prompt:input.prompt,promptHash:input.promptHash};
+      }catch(error){nztEligibility={model:NZT,status:'blocked',issue:publicError(error)};}
+    }
     let promptHash:string|undefined;
     try{
       const span=source.slice(segment.start,segment.end);
@@ -47,7 +57,7 @@ export async function seedChecklist(root:string, episodeId:string,ym=false,ids?:
         if(ym){prompt=request.prompt;bytes=(await checkedMultipart(root,{model:reviewModel,...request},files)).payload.body.size;}
       }
     }catch(error){issues.push(publicError(error));}
-    segments.push({...(ym?{sourcePrompt:raw.prompt,prompt,bytes,sourceSegment:segment.seedance?.sourceSegment,
+    segments.push({...(ym?{nztEligibility,sourcePrompt:raw.prompt,prompt,bytes,sourceSegment:segment.seedance?.sourceSegment,
       eligibleModels:reviewModel===YM_SECONDS?[YM_SECONDS]:[YM,YM_SECONDS],perRequestIssue}:{}),episodeId,segmentId:segment.id,targetDuration:segment.targetDurationSeconds??segment.duration,duration:segment.duration,
       ratio:segment.seedance?.ratio??segment.parameters.ratio,counts,assets,sourcePromptHash:raw.promptHash,promptHash,narration:segment.narration,
       status:issues.length?'blocked':'ready',issues});

@@ -13,7 +13,7 @@ import { withSkillService } from './seedance-codex-skills.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const codex = process.env.METASOCLI_CODEX_BIN ?? 'codex';
-const ids = Object.keys(seedanceEntries).filter(id=>process.argv.includes('--yingman')||!seedanceEntries[id].provider);
+const ids = ['ycy480sd2','ycy720sd2','yiciyuang2',...(process.argv.includes('--yingman')?['yingman2','ym2','ym2s','nzt2']:[])];
 const scratch = await mkdtemp(join(tmpdir(), 'metasocli-ycy-skill-'));
 const story = join(scratch, 'story');
 const profile = join(scratch, 'codex-profile');
@@ -27,6 +27,20 @@ const videoCalls=[],originals=new Map(),models=new Map();
 const server = createServer(async (req,res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
+  if(req.url==='/v1/models'||req.url.startsWith('/v1/generations')){
+    assert.equal(req.headers.authorization,'Bearer nzt-installed-fixture');
+    const model=seedanceEntries.nzt2.model;
+    if(req.url==='/v1/models')return res.end(JSON.stringify({data:[{id:model,type:'video',resolutions:['720p'],aspect_ratios:['9:16'],durations:[5],price:{unit:'per_task'}}]}));
+    const sent=req.method==='POST',id=sent?'installed_tt_'+(++creates):req.url.split('/')[3];
+    videoCalls.push({method:req.method,path:req.url,model,id});
+    if(sent){
+      assert.equal(JSON.parse(Buffer.concat(chunks)).model,model);
+      originals.set(id,sample);
+    }
+    assert.ok(originals.has(id));
+    if(req.url.endsWith('/content')){res.setHeader('content-type','video/mp4');return res.end(originals.get(id));}
+    return res.end(JSON.stringify({id,model,type:'video',status:sent?'queued':'succeeded',cost:412}));
+  }
   if(req.url.startsWith('/v1/videos')){
     videoCalls.push({method:req.method,path:req.url});
     if(req.method==='POST')creates++;
@@ -112,7 +126,7 @@ try {
       const ui=yaml(await readFile(join(dir,'agents','openai.yaml'),'utf8'));
       const display=seedanceEntries[id].trigger.slice(1);
       assert.equal(ui.policy.allow_implicit_invocation,id==='ym2');assert.equal(ui.interface.display_name,display);
-      if(['ym2','ym2s'].includes(id))assert.equal(ui.interface.default_prompt,seedanceEntries[id].trigger);
+      if(['ym2','ym2s','nzt2'].includes(id))assert.equal(ui.interface.default_prompt,seedanceEntries[id].trigger);
       const wrapper=await readFile(path,'utf8');
       const link=wrapper.match(/\]\(<(.+?)>\)/u);
       const canonical=resolve(dir,link[1]);
@@ -138,6 +152,7 @@ try {
       ['$ycy480sd2.50 生成第2集',0], ['生成第2集',-1],
       ['$yiciyuang2.5cli 按这份剧本准备第1到3集',2], ['$yiciyuang2.5cl 生成第2集',2],
       ['$yiciyuang2.5cli',2],
+      ['$nzt2.5tt720p9:16(350) 生成第1集第1段',6], ['$nzt2.5tt720p9:16(350)生成第1集第2段',6],
       ['$yingman2.5sd 准备第16集',3], ['$ym2.5sd720p9:16 生成第16集第1段',4],
       ['$ym2.5sd720p9:160 生成第16集第1段',4], ['$ym2.5sd720p9:16:s 生成第17集第5段',5],
     ]) {
@@ -150,7 +165,11 @@ try {
       const snippets=responses.flatMap(s=>s.split('\n').filter(t=>/ycy/i.test(t)).map(t=>t.slice(0,170)).slice(-12));
       const sources=row.skills.filter(s=>ids.includes(s.name)).map(s=>[s.name,s.scope]);
       let selectedModel;
-      if(index===5||message.startsWith('$ym2.5sd720p9:16 ')){
+      if(index===6){
+        assert.deepEqual(got,['nzt2']);
+        selectedModel=(await skillDecision({entry:got[0],message,intent:'select'})).model;
+        assert.equal(selectedModel,seedanceEntries.nzt2.model);
+      }else if(index===5||message.startsWith('$ym2.5sd720p9:16 ')){
         assert.equal(got.length,1);assert.ok(['ym2','ym2s'].includes(got[0]));
         selectedModel=(await skillDecision({entry:got[0],message,intent:'select'})).model;
         assert.equal(selectedModel,seedanceEntries[ids[index]].model);
@@ -158,7 +177,7 @@ try {
       report.prompts.push({cwd:cwd===root?'repo':'independent-story',message,loaded:got,selectedModel,...(index===2?{fullBodyInModelInput:true}:{})});
     }
     responses=[];
-    for(const id of ['ym2','ym2s'].filter(id=>ids.includes(id))){
+    for(const id of ['ym2','ym2s','nzt2'].filter(id=>ids.includes(id))){
       responses=[];
       const message='只选型号',entry=row.skills.find(s=>s.enabled&&s.name===id);
       await withSkillService(cwd,env,async api=>{
@@ -210,6 +229,8 @@ try {
     ['$ycy480sd2.5 不要生成第2集','generate','no_submission'],
     ['如果用 $ycy480sd2.5 生成第2集要多少钱？','generate','no_submission'],
     ['$ycy480sd2.5 只看状态','status','no_submission'], ['$ycy720sd2.5 生成第2集','generate','no_submission'],
+    ['$nzt2.5tt720p9:16(350)','select','model_selected','nzt2'],
+    ['$nzt2.5tt720p9:16(350)X生成第1集','generate','no_submission','nzt2'],
     ['$yingman2.5sd','select','prepare_story','yingman2'],
     ['$ym2.5sd720p9:16','generate','model_selected','ym2'],
     ['$ym2.5sd720p9:16:s','select','model_selected','ym2s'],
@@ -251,7 +272,7 @@ try {
     await writeFile(source,prompt);
     await writeFile(draft,JSON.stringify({episodeId:'ep-1',source,kind:'video-prompts',segments:[
       {id:'s01',start:0,end:prompt.length,duration:5,seedance:{assets:[]}}]}));
-    const env={...testEnv,METASO_RUNTIME_DIR:join(scratch,'ym-runtime'),METASOCLI_YINGMAN_VIDEO_API_KEY:'fixture-skill-only'};
+    const env={...testEnv,METASO_RUNTIME_DIR:join(scratch,'ym-runtime'),METASOCLI_YINGMAN_VIDEO_API_KEY:'fixture-skill-only',METASOCLI_NZT_VIDEO_API_KEY:'nzt-installed-fixture'};
     const checked=async(args)=>{
       const p=await processOutput(process.execPath,args,story,env);assert.equal(p.code,0,p.out+p.err);return JSON.parse(p.out);
     };
@@ -291,6 +312,19 @@ try {
     assert.equal(named.segments[0].taskId,tasks[1]);assert.equal(creates,before);
     for(const result of [latest,named])assert.equal(result.segments[0].output.sha256,digest(result.segments[0].taskId));
     const count=videoCalls.length;await send('ym2','取回第一集第一段','collect');assert.equal(videoCalls.length,count);
+    const tt=[];
+    for(const ui of [false,true]){
+      const text=prompt+' TT '+Number(ui);await writeFile(source,text);
+      await writeFile(draft,JSON.stringify({episodeId:'ep-1',source,kind:'video-prompts',segments:[
+        {id:'s01',start:0,end:text.length,duration:5,seedance:{assets:[]}}]}));
+      await checked([cli,'import','--root',story,'--draft',draft,'--replace']);
+      const sent=await send('nzt2',(ui?'':seedanceEntries.nzt2.trigger)+'生成第一集第一段','generate',ui?{selectedInUI:true}:{});
+      assert.equal(sent.accepted,1);assert.equal(sent.provider,'nzt');
+      const at=creates,got=await send('ym2','取回第一集第一段','collect');
+      assert.equal(got.segments[0].taskId,sent.segments[0].taskId);assert.equal(got.segments[0].output.sha256,digest(got.segments[0].taskId));assert.equal(creates,at);
+      tt.push({ui,taskId:got.segments[0].taskId,hash:got.segments[0].output.sha256});
+    }
+    report.tt=tt;
     report.independentConversation={story,selected,submitted:submitted.segments[0].operationId,tasks,
       copies:[out,latest,named].map(r=>r.segments[0]),videoCalls,repeatRequests:0,collectionPosts:0};
   }

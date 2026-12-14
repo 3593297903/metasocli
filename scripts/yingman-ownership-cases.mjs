@@ -108,7 +108,13 @@ export default async function ownershipCases(ctx){
     const rec=JSON.parse(await readFile(file,'utf8'));
     const legacy={root:rec.root,identity:rec.identity,submittedAt:rec.submittedAt,observed:{status:'generated',rawStatus:'completed'}};
     await writeFile(file,JSON.stringify(legacy));job.candidateTaskId=own.taskId;await save(f.root,job);
-    const mark=calls.length,held=await collect(f);
+    const mark=calls.length;
+    // Only special1 may omit model. A max order with a model-less receipt must stay blocked.
+    const mismatch=await collect(f);
+    assert.equal(mismatch.delivered,0);assert.equal(mismatch.segments[0].issue.code,'SEED_STATE');
+    assert.equal(calls.length,mark);
+    await writeFile(file,JSON.stringify({...legacy,model:rec.model}));
+    const held=await collect(f);
     assert.equal(held.delivered,0);assert.match(JSON.stringify(held),/归属待核对/u);assert.equal(calls.length,mark);
     assert.equal(hash(await readFile(cached.output.absolutePath)),cached.output.sha256);
     const exact=await child(['yingman','collect','--root',f.root,'--task',own.taskId]);
