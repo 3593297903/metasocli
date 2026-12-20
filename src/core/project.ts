@@ -12,12 +12,22 @@ import { normalizeText, validateCoverage } from '../story/text.js';
 import { validateNarration } from '../story/narration.js';
 import { normalizeTargetDurationSeconds } from '../story/duration.js';
 
+// Large submissions recheck the live manifest several times per segment. Compare the
+// complete stable read each time. Only reuse the YAML parse, never a caller's mutable Story.
+let parsedManifest:{file:string;text:string;raw:unknown}|undefined;
 export async function loadStory(input: string): Promise<Story> {
   const root = await safePath(input);
   const file = await projectPath(root, 'metasocli.yaml');
   if (!await exists(file)) fail('NOT_INITIALIZED', 'No metasocli.yaml at the explicit project root.');
   let raw: unknown;
-  try { raw = parseYaml((await readStable(file)).toString('utf8'), { maxAliasCount: 0 }); }
+  try {
+    const text=(await readStable(file)).toString('utf8');
+    if(parsedManifest?.file===file&&parsedManifest.text===text)raw=parsedManifest.raw;
+    else {
+      raw=parseYaml(text,{maxAliasCount:0});
+      parsedManifest={file,text,raw};
+    }
+  }
   catch { return fail('INVALID_MANIFEST', 'Cannot parse metasocli.yaml.'); }
   const story = parse(Manifest, raw);
   if (new Set(story.episodes.map(e => e.id)).size !== story.episodes.length || new Set(story.assets.map(a => a.recipe.assetId)).size !== story.assets.length) {

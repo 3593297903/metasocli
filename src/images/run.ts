@@ -14,7 +14,8 @@ import { runtimeDirectory } from '../jobs/coordinator.js';
 import { buildRequest } from '../metaso/h3.js';
 import { storySelection } from '../yingman/instructions.js';
 import { originalLines } from '../yingman/source.js';
-import { YM_SECONDS, prepareInputs, verifiedFiles } from '../seedance/request.js';
+import { zyEligibility } from '../seedance/checklist.js';
+import { YM_SECONDS, orderedBindings, prepareInputs, verifiedFiles } from '../seedance/request.js';
 import type { Fetch } from '../metaso/transport.js';
 import { type ImageClient } from './client.js';
 import { resolvedImage, type ImagePlanRecord, type ImageJobRecord, type ImageRunRecord } from './contracts.js';
@@ -257,17 +258,30 @@ export async function checkImageVideoInputs(root:string,plan:ImagePlanRecord){
     for(const binding of plan.scope){const segment=story.episodes.find(e=>e.id===binding.episodeId)!.segments.find(s=>s.id===binding.segmentId)!;
       try{
         if(segment.seedance){
-          const ym=selected||segment.seedance.yingmanSeconds;
+          const ym=selected||segment.seedance.yingmanSeconds||segment.seedance.shortDuration;
           // Preserve the source's actual line endings so the preflight hash is the one sent later.
           if(ym&&!originals.has(binding.episodeId)){
             const ids=plan.scope.filter(b=>b.episodeId===binding.episodeId).map(b=>b.segmentId);
             originals.set(binding.episodeId,await originalLines(root,story,binding.episodeId,ids));
           }
           const raw=ym?originals.get(binding.episodeId)!.episodes.find(e=>e.id===binding.episodeId)!.segments.find(s=>s.id===binding.segmentId)!:segment;
-          const inputs=prepareInputs(story,raw,ym?YM_SECONDS:undefined);
-          await verifiedFiles(root,inputs);
-          segments.push({...binding,ok:true,provider:ym?'yingman':'yiciyuang',duration:inputs.duration,promptHash:inputs.promptHash,
-            assets:inputs.assets.map(({role,path,mime,sha256})=>({role,path,mime,sha256}))});
+          const assets=orderedBindings(story,raw).map(b=>{
+            if(b.problem)fail('ASSET_ROLE',b.problem);
+            if(!b.asset)fail('MISSING_ASSET','Missing registered asset '+b.assetId);
+            return b.asset;
+          });
+          const files=await verifiedFiles(root,{assets});
+          const zhiyingEligibility=ym?await zyEligibility(root,story,raw,files):undefined;
+          const common={...binding,duration:raw.duration,zhiyingEligibility,
+            assets:assets.map(({role,path,mime,sha256})=>({role,path,mime,sha256}))};
+          try{
+            const inputs=prepareInputs(story,raw,ym?YM_SECONDS:undefined);
+            segments.push({...common,ok:true,provider:ym?'yingman':'yiciyuang',promptHash:inputs.promptHash});
+          }catch(error){
+            if(!zhiyingEligibility)throw error;
+            const ready=Object.values(zhiyingEligibility).some(line=>line.status==='ready');
+            segments.push({...common,ok:ready,provider:'seedance',yingmanIssue:publicError(error),...(!ready?{error:publicError(error)}:{})});
+          }
         }else{
           const built=await buildRequest(root,story,{...segment,parameters:{...segment.parameters,contextIr:true}});
           segments.push({...binding,ok:true,requestBytes:built.summary.requestBytes,requestHash:built.summary.requestHash,assets:built.summary.assets});

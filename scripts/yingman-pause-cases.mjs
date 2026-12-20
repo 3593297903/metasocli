@@ -19,7 +19,7 @@ export default async function accountPauseCases(ctx){
     const resumed=await say(f,more,'continue');
     const additional=attempts().slice(initial.length);
     assert.deepEqual(counts(additional),[0,0,1]);
-    assert.equal(resumed.accepted,2);assert.equal(resumed.segments[1].operationId,first.segments[1].operationId);
+    assert.equal(resumed.accepted,1);assert.equal(resumed.reused,1);assert.equal(resumed.segments[1].operationId,first.segments[1].operationId);
     await say(f,more,'continue');
     assert.deepEqual(counts(attempts()),[1,1,1]);
     assert.deepEqual(calls.filter(c=>c.scenario===ctx.c.name).map(c=>c.method),['POST','POST','POST']);
@@ -30,8 +30,8 @@ export default async function accountPauseCases(ctx){
     const saved=(await say(f,'生成第一集第三段','generate')).segments[0];
     ctx.c.onPost=({fields})=>fields.prompt.includes('s02')?{http:429,body:rejection}:{};
     const out=await say(f,'生成第一集的视频','generate');
-    assert.deepEqual(out.segments.map(r=>r.submission),['已受理','拒收','已受理']);
-    assert.equal(out.accepted,2);assert.equal(out.segments[2].taskId,saved.taskId);
+    assert.deepEqual(out.segments.map(r=>r.submission),['已受理','拒收','复用原单']);
+    assert.equal(out.accepted,1);assert.equal(out.reused,1);assert.equal(out.segments[2].taskId,saved.taskId);
     assert.equal(out.segments[2].operationId,saved.operationId);
     assert.deepEqual(attempts().map(r=>r.segmentId),['s03','s01','s02']);
     assert.deepEqual(calls.filter(c=>c.scenario===ctx.c.name).map(c=>c.method),['POST','POST','POST']);

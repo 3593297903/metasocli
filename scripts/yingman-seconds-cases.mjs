@@ -1,6 +1,7 @@
 // Run by yingman-smoke.mjs. Every send/collect invocation is a fresh process.
 // The receiver inspects the original multipart body and correlates the intent on disk.
 import assert from 'node:assert/strict';
+import {syntheticThread} from './seedance-turn-fixture.mjs';
 import * as fs from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -103,13 +104,16 @@ export default async function seconds(t){
    assert.deepEqual(checked.assets.map(a=>a.assetId),ids);
    const digests=await Promise.all(checked.assets.map(async a=>hash(await fs.readFile(join(f.root,a.path)))));
    assert.equal(new Set(digests).size,3);
-   const selected=await say(f,sec,'select',{entry:'ym2s'});assert.equal(selected.message,'已选 720p 竖屏按秒');
+   const turn=syntheticThread();
+   const selected=await say(f,sec,'select',{entry:'ym2s'},turn(sec));assert.equal(selected.message,'已选 720p 竖屏按秒');
    const opts={prior:selected.prior};
-   const preview=await say(f,'预览第17集第5段视频','prepare',opts),segment=row(preview);
+   const preview=await say(f,'预览第17集第5段视频','prepare',opts,turn('预览第17集第5段视频')),segment=row(preview);
    assert.deepEqual([segment.episodeId,segment.segmentId,segment.targetDuration,segment.duration,segment.sourceSegment],
      ['ep-17','s05',5.6,6,sourceSegment]);
    assert.equal(segment.request.prompt,expected);assert.equal(attempts().length,0);
-   const submit=await say(f,'生成第17集第5段视频','generate',opts),sent=row(submit);
+   assert.equal((await say(f,'生成第17集第5段视频','generate',opts,turn('生成第17集第5段视频'))).status,'no_submission');
+   const next=await say(f,sec,'select',{entry:'ym2s'},turn(sec));
+   const submit=await say(f,'生成第17集第5段视频','generate',{prior:next.prior},turn('生成第17集第5段视频')),sent=row(submit);
    assert.equal(submit.accepted,1,JSON.stringify(sent.issue));assert.equal(submit.batchId,preview.batchId);
    assert.equal(sent.billing,'per_second');assert.deepEqual(sent.counts,{image:3,audio:0,video:0});
    const [wire]=attempts();assert.equal(attempts().length,1);
@@ -371,7 +375,7 @@ export default async function seconds(t){
    assert.deepEqual(before,mode==='pause'?['s01','s02']:['s01','s02','s03']);
    const pick=await say(f,old,'select'),resumed=await say(f,more,'continue',{prior:pick.prior});
    if(mode==='pause'){
-     assert.equal(resumed.model,S);assert.equal(resumed.batchId,initial.batchId);assert.equal(resumed.accepted,2);
+     assert.equal(resumed.model,S);assert.equal(resumed.batchId,initial.batchId);assert.equal(resumed.accepted,1);assert.equal(resumed.reused,1);
      assert.equal(resumed.segments[1].operationId,initial.segments[1].operationId);
    }
    if(mode==='lost'){

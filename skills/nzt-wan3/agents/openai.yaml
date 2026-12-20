@@ -1,0 +1,6 @@
+interface:
+  display_name: "nzt-wan3-720p9:16(68)"
+  short_description: "Wan 3 按条生成 720p 竖屏，5–15 秒，按原单取回"
+  default_prompt: "$nzt-wan3-720p9:16(68)"
+policy:
+  allow_implicit_invocation: false

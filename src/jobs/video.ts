@@ -179,8 +179,8 @@ export async function downloadVideo(root: string, job: DownloadJob, url: string,
     if (length && !response.headers.get('content-encoding') && Number(length) !== size) fail('DOWNLOAD_TRUNCATED', 'Video body does not match Content-Length.');
     await handle.sync(); await handle.close();
     const metadata = await inspectVideo(temp);
-    if (job.provider!=='yingman' && job.provider!=='nzt' && Math.abs(metadata.duration - duration) > 1) fail('VIDEO_DURATION', 'Downloaded video duration differs from the planned duration.');
-    if (job.provider!=='yingman' && job.provider!=='nzt' && ratio !== 'adaptive') {
+    if (job.provider!=='yingman' && job.provider!=='nzt' && job.provider!=='zhiying' && Math.abs(metadata.duration - duration) > 1) fail('VIDEO_DURATION', 'Downloaded video duration differs from the planned duration.');
+    if (job.provider!=='yingman' && job.provider!=='nzt' && job.provider!=='zhiying' && ratio !== 'adaptive') {
       const [w, h] = ratio.split(':').map(Number);
       if (Math.abs(metadata.width / metadata.height / (w! / h!) - 1) > 0.03) fail('VIDEO_RATIO', 'Downloaded video aspect ratio differs from the plan.');
     }

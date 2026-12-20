@@ -17,8 +17,8 @@ const reply=z.object({id:TaskId.optional(),task_id:TaskId.optional(),model:z.str
 // Only a positive refusal without an acceptance signal can settle a create attempt.
 function suggestsAcceptance(text:string){
   if(/(?:可能|也许|或许|是否)(?:已|未)?(?:被)?(?:受理|建单|创建)|(?:不确定|无法确认|不能确认)|possibly|unclear whether/iu.test(text))return true;
-  const remainder=text.replace(/(?:未|没有)(?:被|曾)?(?:受理|创建|建单|进入队列|排队)|\bnot (?:accepted|created|queued)\b/giu,'');
-  return /已(?:经)?(?:进入(?:队列|排队)|入队|排队|受理|接收|接受|建单|创建)|进入队列|排入队列|排队中|处理中|创建成功|请勿重复提交|可能已|是否(?:已)?受理|(?:结果|状态)(?:未知|不明)|\b(?:accepted|created|queued|in_progress|processing|uncertain|unknown)\b|may (?:have|be)/iu.test(remainder);
+  const remainder=text.replace(/(?:未|没有)(?:被|曾)?(?:受理|创建|建单|进入队列|扣款|扣费|排队)|\bnot (?:accepted|created|queued)\b/giu,'');
+  return /已(?:经)?(?:进入(?:队列|排队)|入队|排队|受理|接收|接受|建单|创建)|进入队列|排入队列|排队中|处理中|创建成功|(?:请勿|不要|禁止)重复|已(?:经)?扣(?:款|费|除)|任务号|可能已|是否(?:已)?受理|(?:结果|状态)(?:未知|不明)|\b(?:accepted|created|queued|in_progress|processing|uncertain|unknown|charged|billed|pending|enqueued|ambiguous|duplicate|do not resubmit|do not retry|task.?id)\b|may (?:have|be)/iu.test(remainder);
 }
 export function clearLimitReason(detail:string){
   return /未(?:予|被)?(?:受理|接受|创建|建单)|(?:素材|图片|音频|视频|请求)被拒|拒(?:绝|收)|not (?:accepted|created)|\brejected\b/iu.test(detail)&&!suggestsAcceptance(detail);
@@ -42,21 +42,50 @@ function legacyAccountScope(value:unknown):boolean{
     (['scope','limit_scope','rate_limit_scope'].includes(key)&&child==='account')||legacyAccountScope(child));
 }
 
-function createEvidence(body:unknown,detail:string,status:number){
-  const envelope=dictionary(body),error=dictionary(envelope?.error);
-  // Inspect the current request and its error, never IDs/statuses inside diagnostic history.
-  const current=[envelope,dictionary(envelope?.data),dictionary(envelope?.task)].filter(v=>v!==undefined);
-  const acceptedStatus=/^(?:queued|accepted|created|running|completed|processing|in_progress)$/iu;
-  const ambiguous=suggestsAcceptance(detail)||current.some(v=>v.id!=null||v.task_id!=null||v.video_id!=null)||
-    [...current,error].some(v=>v&&(v.success===true||v.accepted===true||v.created===true||acceptedStatus.test(String(v.status))||
-      suggestsAcceptance(String(v.message??''))))||error?.task_id!=null||error?.video_id!=null;
+export function createEvidence(body:unknown,status:number,headers:Headers,provider:'yingman'|'nzt'|'zhiying'){
+  // Do not follow references to earlier orders, diagnostic history or material IDs.
+  const envelope=dictionary(body);
+  const current=[envelope,dictionary(envelope?.data),dictionary(envelope?.task),dictionary(envelope?.error)]
+    .filter(v=>v!==undefined);
+  for(const v of current.slice(1)){
+    for(const child of [v.error,v.data,v.task]){const row=dictionary(child);if(row)current.push(row);}
+  }
+  const details=current.flatMap(v=>[v.message,v.reason,v.detail,v.error,v.code]).filter(v=>typeof v==='string');
+  const ambiguous=headers.has('location')||details.some(suggestsAcceptance)||current.some(v=>
+    ['id','task_id','video_id','generation_id','taskId','videoId','generationId','status_url','result_url','task_url','location',
+      'cost','cost_points','charged_points'].some(field=>v[field]!=null)||
+    v.success===true||v.accepted===true||v.created===true||v.charged===true||
+    /^(?:queued|accepted|created|running|completed|processing|in_progress|review|succeeded|cancelled|canceled)$/iu.test(String(v.status)));
+  const detail=details.join(' ');
   const concurrentLimit=/(?:并发.{0,12}(?:超限|超过.{0,5}上限|达到.{0,5}上限|已达.{0,5}上限|已满)|concurren(?:cy|t)[_ -](?:(?:tasks?|requests?)[_ -])?limit[_ -](?:exceeded|reached)|too many concurrent (?:requests|tasks))/iu;
-  const modelMissing=status===404&&(error??envelope)?.code==='model_not_found';
-  const refusal=clearLimitReason(detail)||modelMissing||current.some(v=>v.accepted===false||v.status==='rejected')||
-    error?.accepted===false||error?.status==='rejected'||status===429&&!!error&&concurrentLimit.test(detail)||
+  const modelMissing=status===404&&current.some(v=>v.code==='model_not_found');
+  const maintenance=/maintenance|维护中|线路维护/iu.test(detail);
+  const refusal=details.some(clearLimitReason)||modelMissing||current.some(v=>v.accepted===false||v.created===false||v.status==='rejected')||
+    status===429&&provider==='yingman'&&!!dictionary(envelope?.error)&&concurrentLimit.test(detail)||
     /(?:素材|图片|音频|视频).{0,10}(?:不合规|不支持|无效)|认证失败|积分不足|余额不足|invalid[_ ](?:api[_ ]key|request|file|(?:reference[_ ])?(?:image|audio|video))|insufficient[_ ](?:credits|balance)|unauthorized|unsupported[_ ](?:media|file)/iu.test(detail);
-  const scoped=[envelope,error].some(v=>v&&[v.scope,v.limit_scope,v.rate_limit_scope].includes('account'));
-  return {rejected:!!envelope&&!ambiguous&&refusal,accountPause:accountPauseDetail(detail)??(status===429&&scoped?true:undefined)};
+  const scoped=current.some(v=>[v.scope,v.limit_scope,v.rate_limit_scope].includes('account'))||headers.get('x-ratelimit-scope')==='account';
+  const accountPause=[401,402,403].includes(status)||(accountPauseDetail(detail)??(scoped||provider!=='yingman'&&status===429));
+  const eligible=[400,401,402,403,404,413,415,422,429].includes(status)||provider==='zhiying'&&status===503&&maintenance;
+  return {rejected:eligible&&!!envelope&&!ambiguous&&refusal,accountPause,maintenance};
+}
+
+const videoIds=['id','task_id','generation_id','video_id'];
+export function checkTaskEcho(row:Record<string,unknown>,id:string,terminal:boolean,path:string,origin:string){
+  const ids=[row,dictionary(row.data),dictionary(row.task)].filter(v=>v!==undefined);
+  for(const part of ids){
+    const flags=[part.accepted,part.created,...(terminal?[]:[part.success])];
+    if(videoIds.some(name=>part[name]!=null&&TaskId.safeParse(part[name]).data!==id)||
+      flags.some(value=>value!==undefined&&value!==true)||
+      part.type!=null&&part.type!=='video'||part.object!=null&&part.object!=='video'||
+      part.status_url!=null&&part.status_url!==path&&part.status_url!==origin+path||
+      part!==row&&part.status!=null&&part.status!==row.status)
+      fail('SEED_CONTRACT','视频回执中的任务号、状态或归属互相矛盾，保留原操作待核实。');
+  }
+}
+export function videoReason(data:unknown,key:string,prompt?:string){
+  const text=diagnostic(data,key);
+  const clean=prompt?text.replaceAll(prompt.replace(/[\u0000-\u001f\u007f]/gu,' '),'[redacted]'):text;
+  return clean.replace(/(?:\b(?:api[_ -]?key|authorization|cookie|ticket|sig(?:nature)?)\b|\b(?:sk-|nzt-))\s*[:=]?\s*\S+/giu,'[redacted]').slice(0,350);
 }
 export class ApiError extends Error {
   constructor(readonly status:number,readonly retryMs:number,readonly detail='',readonly location?:ErrorLocation,readonly invalidLocation=false,
@@ -157,7 +186,7 @@ export class SeedClient {
     if(!/^[\x21-\x7e]+$/u.test(key))fail('CREDENTIAL_INVALID','Invalid Seedance video credential.');
     return new SeedClient(key);
   }
-  protected async json(url:string,init:RequestInit,yingmanCreate=false):Promise<unknown>{
+  protected async json(url:string,init:RequestInit,yingmanCreate=false,checkLocation?:(url:string,data:unknown)=>void,prompt?:string):Promise<unknown>{
     const response=await fetch(url,{...init,headers:{...init.headers,Authorization:'Bearer '+this.key},redirect:'error',
       signal:AbortSignal.timeout(init.method==='POST'?300000:30000)});
     if(!response.ok){
@@ -170,8 +199,8 @@ export class SeedClient {
         let body;
         try{body=JSON.parse(raw);}catch{if(response.headers.get('content-type')?.startsWith('text/plain'))body=raw;}
         const error=body?.error??body;
-        detail=diagnostic(error,this.key);
-        if(yingmanCreate)evidence=createEvidence(body,detail,response.status);
+        detail=yingmanCreate?videoReason(error,this.key,prompt):diagnostic(error,this.key);
+        if(yingmanCreate)evidence=createEvidence(body,response.status,response.headers,'yingman');
         else if(init.method==='POST'&&response.status===429)legacyScope=legacyAccountScope(body)||
           /(?:全账号|整个账号|账户|账号).{0,12}(?:冷却|暂停提交|限流)|account.{0,12}(?:cooldown|rate.limit)/iu.test(detail);
         if(error && typeof error==='object'){
@@ -179,14 +208,17 @@ export class SeedClient {
           if(position.success)location=position.data;else invalidLocation=true;
         }
       }catch{await response.body?.cancel().catch(()=>{});}
-      const accountCooldown=evidence?.accountPause??(response.status===429&&(legacyScope||response.headers.get('x-ratelimit-scope')==='account'));
+      const accountCooldown=(yingmanCreate&&[401,402,403].includes(response.status))||(evidence?.accountPause??(response.status===429&&(legacyScope||response.headers.get('x-ratelimit-scope')==='account')));
       const delayKnown=Number.isFinite(ms)&&!!retryHeader&&/^(?:\d+(?:\.\d+)?|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[\w ,:-]+(?:GMT|\d{4}))$/iu.test(retryHeader);
       const unknownDelay=yingmanCreate&&accountCooldown&&!delayKnown;
       const safeDelay=unknownDelay?0:Math.min(ms??0,accountCooldown?Date.UTC(9999,11,31)-Date.now():3600000);
       throw new ApiError(response.status,safeDelay,detail,location,invalidLocation,
         response.status<500&&!!evidence?.rejected,accountCooldown,unknownDelay);
     }
-    return JSON.parse((await boundedBody(response,1024*1024)).toString('utf8'));
+    const data=JSON.parse((await boundedBody(response,1024*1024)).toString('utf8'));
+    const location=response.headers.get('location');
+    if(location!==null)checkLocation?.(location,data);
+    return data;
   }
   private async call(url:string,init:RequestInit){
     const data=reply.safeParse(await this.json(url,init));

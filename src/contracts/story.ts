@@ -14,6 +14,7 @@ export const SeedAsset = z.object({
 }).strict();
 export const SeedInputs = z.object({
   assets: z.array(SeedAsset).default([]),
+  shortDuration: z.literal(true).optional(),
   yingmanSeconds: z.literal(true).optional(),
   sourceSegment: z.object({id:z.string().trim().min(1).max(80),ordinal:z.number().int().min(1).max(10000),
     part:z.string().min(1).max(120).optional()}).strict().optional(),
@@ -59,6 +60,8 @@ export const Segment = z.object({
   if (!segment.seedance && (segment.duration > 15 || segment.references.length > 9)) {
     context.addIssue({ code: 'custom', message: 'Extended inputs require Seedance settings.' });
   }
+  if (segment.seedance?.shortDuration && (segment.targetDurationSeconds??segment.duration)<4)
+    context.addIssue({code:'custom',path:['targetDurationSeconds'],message:'A short segment must be at least four seconds.'});
   if (segment.targetDurationSeconds !== undefined && !(segment.seedance
     ? Math.ceil(segment.targetDurationSeconds) === segment.duration
     : targetMatchesDuration(segment.duration, segment.targetDurationSeconds))) {
@@ -92,7 +95,7 @@ export const ImportDraft = z.object({
       if (segment.references.length > 9) issue('references', `H3 images ${segment.references.length}, maximum 9`);
       continue;
     }
-    const minimum=segment.seedance.yingmanSeconds?4:5;
+    const minimum=segment.seedance.yingmanSeconds||segment.seedance.shortDuration?4:5;
     if (segment.duration < minimum || segment.duration > 30) issue('duration', `Seedance duration ${segment.duration}s, expected ${minimum}–30s`);
     const counts = seedCounts(segment);
     for (const role of seedRoles) {

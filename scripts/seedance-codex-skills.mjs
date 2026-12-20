@@ -36,12 +36,30 @@ export async function withSkillService(cwd, env, visit) {
     await request('initialize',{clientInfo:{name:'metasocli-skill-setup',version:'1'},capabilities:{experimentalApi:true}});
     send({method:'initialized'});
     return await visit({
+      recentTurns:async threadId=>(await request('thread/turns/list',{threadId,sortDirection:'desc',limit:2,itemsView:'summary'})).data,
       list: async cwds=>(await request('skills/list',{cwds,forceReload:true})).data,
       disableFile: async path=>(await request('skills/config/write',{path,enabled:false})).effectiveEnabled,
+      enableFile: async path=>(await request('skills/config/write',{path,enabled:true})).effectiveEnabled,
       async startSelectedSkillTurn(name, path, text) {
         const {thread} = await request('thread/start',{cwd,ephemeral:true,sandbox:'read-only',approvalPolicy:'never'});
         await request('turn/start',{threadId:thread.id,input:[{type:'skill',name,path},{type:'text',text}]});
       },
+      // An isolated local Codex can also persist a test conversation for the
+      // second process that checks the host's current and preceding turns.
+      async startConversation(){
+        return (await request('thread/start',{cwd,ephemeral:false,sandbox:'read-only',approvalPolicy:'never'})).thread.id;
+      },
+      async startTurn(threadId,input){return (await request('turn/start',{threadId,input})).turn.id;},
     });
   } finally { lines.close(); p.stdin.destroy(); p.stdout.destroy(); p.stderr.destroy(); p.kill(); }
+}
+
+// Only the host thread is consulted. No thread history or tool text is written
+// to disk or passed back to the Skill. Keep provider keys out of this process.
+export async function recentTurns(){
+  const threadId=process.env.CODEX_THREAD_ID;
+  if(!/^[0-9a-f-]{36}$/iu.test(threadId??''))return [];
+  const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>
+    /^(?:path|systemroot|windir|os|comspec|pathext|number_of_processors|processor_architecture|username|programfiles|home|userprofile|appdata|localappdata|temp|tmp|codex_home)$/iu.test(key)));
+  return withSkillService(process.cwd(),env,api=>api.recentTurns(threadId)).catch(()=>[]);
 }

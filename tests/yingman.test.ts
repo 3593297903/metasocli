@@ -278,3 +278,19 @@ it('video millisecond rounding and optional dimensions',()=>{
    expect(check({input_videos:[{...video,...patch}]}).result).toBe('conflict');
  expect(check({input_videos:[{...video,duration_ms:null}]}).result).toBe('unverified');
 });
+
+it.each([{generation_id:'other'},{accepted:false},{type:'image'},{error:'失败'}])('checks parallel fields on completed Yingman queries %#',async patch=>{
+  const {client,request}=operation();
+  const send=vi.spyOn(globalThis,'fetch').mockResolvedValue(Response.json({id:'id',model:YM,status:'completed',...patch}));
+  try{await expect(client.query('id',YM,false,request)).rejects.toMatchObject({code:'SEED_CONTRACT'});}
+  finally{send.mockRestore();}
+});
+it('retains Canceled and Cancelled on a matching order',async()=>{
+  const {client,request}=operation(),send=vi.spyOn(globalThis,'fetch');
+  try{
+    for(const status of ['cancelled','canceled']){
+      send.mockResolvedValueOnce(Response.json({id:'id',model:YM,status,error:{message:'平台取消'}}));
+      expect(await client.query('id',YM,false,request)).toMatchObject({status:'cancelled',reason:'平台取消'});
+    }
+  }finally{send.mockRestore();}
+});

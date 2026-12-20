@@ -1,0 +1,6 @@
+interface:
+  display_name: "zhiying2.5专线1（满血）-720p9:16(348)"
+  short_description: "智赢 2.5 特惠专线 1 满血，720p 竖屏，5–30 秒，按条提交"
+  default_prompt: "$zhiying2.5专线1（满血）-720p9:16(348)"
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,249 @@
+{
+  "mode": "OFFLINE_FIXTURE_ONLY",
+  "note": "仅用于临时模拟。各型号独立新故事或干净快照。不是 CLI 请求、生产配置或下单授权。每个素材取不同的可验证内容。提示词 100 个字符，音频各 3 秒，视频各 3 秒。音频数已含可能存在的旁白。",
+  "snapshot": {
+    "date": "2026-12-19",
+    "source": "https://zhiyingai.org/api/openapi",
+    "version": "2.1.0",
+    "sha256": "738910e521bf3e6ce918acebcdaeeda095e702ea828e6ca8c47c5656f16e3c02"
+  },
+  "platform": "zhiying",
+  "resolution": "720p",
+  "aspectRatio": "9:16",
+  "lines": [
+    {
+      "entry": "zy26l1",
+      "trigger": "$zhiying2.6专线1（满血）-720p9:16(348)",
+      "model": "seedance-2.6-line1",
+      "statusAtReview": "maintenance",
+      "createPath": "/v1/seedance26-line1/generations",
+      "statusPath": "/v1/seedance26-line1/generations/{task_id}",
+      "points720p": 348,
+      "minBalance": 348,
+      "durationSeconds": [
+        4,
+        30
+      ],
+      "promptCharacters": [
+        10,
+        20000
+      ],
+      "maxReferences": {
+        "images": 30,
+        "audios": 10,
+        "videos": 10,
+        "total": 50
+      },
+      "sendTaskUrlsHeader": false
+    },
+    {
+      "entry": "zy26l3",
+      "trigger": "$zhiying2.6专线3（特价）-720p9:16(258)",
+      "model": "seedance-2.6-line3",
+      "statusAtReview": "available",
+      "createPath": "/v1/seedance26-line3/generations",
+      "statusPath": "/v1/seedance26-line3/generations/{task_id}",
+      "points720p": 258,
+      "minBalance": 258,
+      "durationSeconds": [
+        4,
+        30
+      ],
+      "promptCharacters": [
+        1,
+        15000
+      ],
+      "maxReferences": {
+        "images": 10,
+        "audios": 5,
+        "videos": 0,
+        "total": 15
+      },
+      "sendTaskUrlsHeader": false
+    },
+    {
+      "entry": "zy25l1",
+      "trigger": "$zhiying2.5专线1（满血）-720p9:16(348)",
+      "model": "sd-2.5-fullblood-line1",
+      "statusAtReview": "available",
+      "createPath": "/v1/sd25-line1/generations",
+      "statusPath": "/v1/sd25-line1/generations/{task_id}",
+      "points720p": 348,
+      "minBalance": 348,
+      "durationSeconds": [
+        5,
+        30
+      ],
+      "promptCharacters": [
+        1,
+        20000
+      ],
+      "maxReferences": {
+        "images": 30,
+        "audios": 10,
+        "videos": 10,
+        "total": 30
+      },
+      "sendTaskUrlsHeader": true
+    },
+    {
+      "entry": "zy25l2",
+      "trigger": "$zhiying2.5专线2（特价）-720p9:16(268)",
+      "model": "sd-2.5-fullblood-line2",
+      "statusAtReview": "maintenance",
+      "createPath": "/v1/generations",
+      "statusPath": "/v1/generations/{task_id}",
+      "points720p": 268,
+      "minBalance": 500,
+      "durationSeconds": [
+        5,
+        30
+      ],
+      "promptCharacters": [
+        1,
+        15000
+      ],
+      "maxReferences": {
+        "images": 10,
+        "audios": 5,
+        "videos": 5,
+        "total": 20
+      },
+      "sendTaskUrlsHeader": true
+    }
+  ],
+  "ep17": [
+    {
+      "sourceId": "S076",
+      "episode": "ep-17",
+      "segmentId": "s076",
+      "ordinal": 1,
+      "rawSeconds": 25.8,
+      "sendSeconds": 26,
+      "images": 2,
+      "audios": 1,
+      "videos": 0
+    },
+    {
+      "sourceId": "S077",
+      "episode": "ep-17",
+      "segmentId": "s077",
+      "ordinal": 2,
+      "rawSeconds": 22.6,
+      "sendSeconds": 23,
+      "images": 11,
+      "audios": 1,
+      "videos": 0
+    },
+    {
+      "sourceId": "S078",
+      "episode": "ep-17",
+      "segmentId": "s078",
+      "ordinal": 3,
+      "rawSeconds": 21.2,
+      "sendSeconds": 22,
+      "images": 1,
+      "audios": 1,
+      "videos": 1
+    },
+    {
+      "sourceId": "S079",
+      "episode": "ep-17",
+      "segmentId": "s079",
+      "ordinal": 4,
+      "rawSeconds": 27.2,
+      "sendSeconds": 28,
+      "images": 26,
+      "audios": 3,
+      "videos": 2
+    },
+    {
+      "sourceId": "S080",
+      "episode": "ep-17",
+      "segmentId": "s080",
+      "ordinal": 5,
+      "rawSeconds": 5.6,
+      "sendSeconds": 6,
+      "images": 3,
+      "audios": 1,
+      "videos": 0
+    }
+  ],
+  "expectations": [
+    {
+      "entry": "zy26l1",
+      "whenMockAllOpen": {
+        "accept": [
+          "S076",
+          "S077",
+          "S078",
+          "S079",
+          "S080"
+        ],
+        "deny": [],
+        "creationCount": 5,
+        "estimatedPoints": 1740
+      },
+      "whenMockSnapshot": {
+        "creationCount": 0
+      }
+    },
+    {
+      "entry": "zy26l3",
+      "whenMockAllOpen": {
+        "accept": [
+          "S076",
+          "S080"
+        ],
+        "deny": [
+          "S077",
+          "S078",
+          "S079"
+        ],
+        "creationCount": 2,
+        "estimatedPoints": 516
+      },
+      "whenMockSnapshot": {
+        "creationCount": 2
+      }
+    },
+    {
+      "entry": "zy25l1",
+      "whenMockAllOpen": {
+        "accept": [
+          "S076",
+          "S077",
+          "S078",
+          "S080"
+        ],
+        "deny": [
+          "S079"
+        ],
+        "creationCount": 4,
+        "estimatedPoints": 1392
+      },
+      "whenMockSnapshot": {
+        "creationCount": 4
+      }
+    },
+    {
+      "entry": "zy25l2",
+      "whenMockAllOpen": {
+        "accept": [
+          "S076",
+          "S078",
+          "S080"
+        ],
+        "deny": [
+          "S077",
+          "S079"
+        ],
+        "creationCount": 3,
+        "estimatedPoints": 804
+      },
+      "whenMockSnapshot": {
+        "creationCount": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+interface:
+  display_name: "zhiying2.6专线3（特价）-720p9:16(258)"
+  short_description: "智赢 2.6 专线 3 特价，720p 竖屏，4–30 秒，按条提交"
+  default_prompt: "$zhiying2.6专线3（特价）-720p9:16(258)"
+policy:
+  allow_implicit_invocation: false

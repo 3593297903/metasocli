@@ -56,11 +56,11 @@ export async function claimYingmanPost(root:string,runtime:string|undefined,oper
 /** One local installation pool across stories and resolutions, independent of the remote task record. */
 export async function capacity(root:string,runtime:string|undefined,operation:string,limit:number,action:'claim'|'restore'|'release'){
   const job=await seedOperation(root,operation);
-  if((job?.provider==='yingman'||job?.provider==='nzt') && !job.credentialRef) return false;
-  const dir=join(runtimeDirectory(runtime),(job?.provider==='yingman'||job?.provider==='nzt')?job.provider+'/'+job.credentialRef:'seedance'),file=await safePath(join(dir,'slots.json'));
+  if((job?.provider==='yingman'||job?.provider==='nzt'||job?.provider==='zhiying') && !job.credentialRef) return false;
+  const dir=join(runtimeDirectory(runtime),(job?.provider==='yingman'||job?.provider==='nzt'||job?.provider==='zhiying')?job.provider+'/'+job.credentialRef:'seedance'),file=await safePath(join(dir,'slots.json'));
   const lock=await waitLease(await safePath(join(dir,'slots.lock')));
   try{
-    if(action==='claim'&&(job?.provider==='yingman'||job?.provider==='nzt')&&await cooldown(dir)>Date.now())return false;
+    if(action==='claim'&&(job?.provider==='yingman'||job?.provider==='nzt'||job?.provider==='zhiying')&&await cooldown(dir)>Date.now())return false;
     let slots=await exists(file)?parse(Slots,await readJson(file)):[];
     const mine=slots.findIndex(s=>samePath(s.root,root)&&s.operation===operation);
     if(action!=='release'){

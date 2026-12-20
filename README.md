@@ -1,8 +1,10 @@
 # metasocli
 
-当前版本为 `0.2.6`。新增 Se2.5 TT 按条生成，复用萤漫的故事和素材，支持跨平台按集段、版号取片。[0.2.6 版本记录与升级](docs/VERSION_0.2.6.md) · [0.2.5 版本记录](docs/VERSION_0.2.5.md) · [0.2.4 版本记录](docs/VERSION_0.2.4.md) · [0.2.3 版本记录](docs/VERSION_0.2.3.md) · [0.2.2 版本记录](docs/VERSION_0.2.2.md) · [0.2.1 版本记录](docs/VERSION_0.2.1.md) · [0.2.0 版本记录](docs/VERSION_0.2.0.md) · [R3 视频容量与恢复](docs/VERSION_SNAPSHOT_20261109_CAPACITY_R3.md) · [一次视频流程](docs/VERSION_SNAPSHOT_20261107_VIDEO_RUN.md) · [一次换提示词](docs/VERSION_SNAPSHOT_20261107_PROMPT_REPLACEMENT.md) · [同 ID 换图](docs/VERSION_SNAPSHOT_20261107_IMAGE_REPLACEMENT.md)
+当前版本为 `0.2.7`。萤漫按次、按秒，牛炸天狗子、Wan 3 和智赢四条专线共用准备入口。旧 TT、小月保留原单取片。[0.2.7 版本记录与升级](docs/VERSION_0.2.7.md) · [八个入口与订单恢复](docs/VIDEO_RECOVERY.md)
 
-独立的 Node.js / TypeScript CLI，支持从完整剧本或成品视频提示词准备素材，通过 Metaso `MiniMax-H3`、创艺坊、萤漫 Seedance 2.5 或 Se2.5 TT 提交、查询、恢复和下载视频。Metaso H3 请求自 2026-09-21 起默认启用 `context_ir_enabled:true`。[创艺坊准备与视频入口](docs/SEEDANCE_SKILL.md) · [萤漫提交与取片](docs/YINGMAN.md)
+[0.2.6 版本记录](docs/VERSION_0.2.6.md) · [0.2.5 版本记录](docs/VERSION_0.2.5.md) · [0.2.4 版本记录](docs/VERSION_0.2.4.md) · [0.2.3 版本记录](docs/VERSION_0.2.3.md) · [0.2.2 版本记录](docs/VERSION_0.2.2.md) · [0.2.1 版本记录](docs/VERSION_0.2.1.md) · [0.2.0 版本记录](docs/VERSION_0.2.0.md) · [R3 视频容量与恢复](docs/VERSION_SNAPSHOT_20261109_CAPACITY_R3.md) · [一次视频流程](docs/VERSION_SNAPSHOT_20261107_VIDEO_RUN.md) · [一次换提示词](docs/VERSION_SNAPSHOT_20261107_PROMPT_REPLACEMENT.md) · [同 ID 换图](docs/VERSION_SNAPSHOT_20261107_IMAGE_REPLACEMENT.md)
+
+独立的 Node.js / TypeScript CLI，支持从完整剧本或成品视频提示词准备素材，通过 Metaso `MiniMax-H3`、创艺坊、萤漫 Seedance 2.5、狗子 2.5、Wan 3 或智赢四条专线提交、查询、恢复和下载视频。Metaso H3 请求自 2026-09-21 起默认启用 `context_ir_enabled:true`。[创艺坊准备与视频入口](docs/SEEDANCE_SKILL.md) · [萤漫提交与取片](docs/YINGMAN.md)
 
 当前源码包含视频四并发持续补位、独立下载，以及 Windows 路径大小写和已完成项目归档的恢复修复。详见 [批次实施报告](docs/VIDEO_BATCH_CONCURRENCY_IMPLEMENTATION_REPORT.md) 与 [独立复核](docs/VIDEO_BATCH_CONCURRENCY_RECHECK.md)。
 
@@ -295,10 +297,20 @@ node dist/cli/main.js resume --root D:\stories\demo --operation <仅需收片的
 
 单段 `status --operation` 查看回执，`resume --operation` 或 `download --operation` 恢复原任务。未知创建可在找回原任务号后使用 `attach-task --operation <操作ID> --task <原任务号> --confirm-task-link`。用户明确授权该段一次新的付费尝试时，使用 `video run --batch <批次ID> --retry-of <操作ID> --accept-unknown-result --confirm`；原单明确失败时省略 `--accept-unknown-result`。重复同一重试命令沿用同一后继操作。所有故事命令必须带 `--root`。
 
+## 智赢 2.6 与 2.5
+
+用 `$yingman2.5sd` 准备故事。`$zhiying2.6专线3（特价）-720p9:16(258)预览第17集` 可离线检查分镜和素材。只选型不创建，点名生成后按受理回执返回。`取回第17集` 按原平台和固定版号混收。见[四个完整口令、独立密钥、安装与使用](docs/ZHIYING.md)。
+
 ## 萤漫 Seedance 2.5
+
+跨平台操作见[八个入口的生成、续发与取片](docs/VIDEO_RECOVERY.md)，包含临时选型失效、原单复用、智赢超价暂停和单次重试。
 
 在独立故事中用 `$yingman2.5sd` 选择一次萤漫，随后可说“生成第一集第一段视频”或“取回第十六集第一、三段”。生成按分镜顺序逐段提交，最后一个任务号落盘即返回。普通取回每段只查最新版一轮，未取旧版会附上补取口令。`$ym2.5sd720p9:16` 选择按次的 `seedance-2.5-max`（5–30 秒，最多 20 图、5 音频、5 视频），`$ym2.5sd720p9:16:s` 选择按秒的 `guan-seedance-2.5`（4–30 秒，最多 30 图、10 音频、10 视频）。只选型号不创建视频。可直接说“$ym2.5sd720p9:16:s 生成第17集第5段视频”。安装、续发、多版选择和正式 MP4 路径见[萤漫操作说明](docs/YINGMAN.md)。
 
-## Se2.5 TT 视频
+## 牛炸天 Wan 3 视频
 
-用 `$yingman2.5sd` 准备故事，再用 `$nzt2.5tt720p9:16(350) 生成第1集第3段` 选择 TT 按条生成。只发口令仅选型。混用萤漫按次、按秒和 TT 后说“取回第1集”可按每段最新版取回，CLI 用 `seedance collect --root . --episodes ep-1`。TT 独立密钥通过 `node scripts/connect-nzt-local.mjs` 在本机填写。详见[选型、素材与续收](docs/YINGMAN.md#tt-与混合收片)和[变更记录](docs/SE25TT.md)。
+复用 `$yingman2.5sd` 和已有牛炸天账号。`$nzt-wan3-720p9:16(68) 预览第17集` 检查短段，`$nzt-wan3-720p9:16(68) 生成第17集第5段视频` 仅提交点名的合规段。固定 720p 竖屏、5–15 秒，最多 10 图、5 音频、5 视频。超限不自动裁短、拆段、删素材或换型。按回执记录积分。中断后说“继续提交上次批次中剩余的段”。“取回第17集”按原单取最新版，点名版号可取历史版本。[操作说明](docs/YINGMAN.md#wan-3-短段)
+
+## 牛炸天狗子 2.5
+
+用 `$yingman2.5sd` 准备故事，再用 `$nzt2.5gouzi720pi9:16(398) 生成第1集第3段` 选择 720p 竖屏按条生成。口令中保留小写 `i`，型号为 `m-1b16a005c2`，支持 5–30 秒。旧小月和 TT 订单仍按原任务号取回，未发段须重新点名。只发口令仅选型。混用萤漫按次、按秒和狗子 2.5 后说“取回第1集”可按每段最新版取回，CLI 用 `seedance collect --root . --episodes ep-1`。沿用原牛炸天密钥，新设备可通过 `node scripts/connect-nzt-local.mjs` 在本机填写。详见[选型、素材与续收](docs/YINGMAN.md#狗子-25-与混合收片)和[旧版 TT 变更记录](docs/SE25TT.md)。

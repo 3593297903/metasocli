@@ -1,6 +1,6 @@
 interface:
-  display_name: "nzt2.5tt720p9:16(350)"
-  short_description: "TT 按条生成 720p 竖屏视频，按原单取回指定集段"
-  default_prompt: "$nzt2.5tt720p9:16(350)"
+  display_name: "nzt2.5gouzi720pi9:16(398)"
+  short_description: "狗子 2.5 满参强化版按条生成 720p 竖屏视频，按原单取回"
+  default_prompt: "$nzt2.5gouzi720pi9:16(398)"
 policy:
   allow_implicit_invocation: false

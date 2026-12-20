@@ -9,10 +9,11 @@ import { TaskId } from '../contracts/task.js';
 import { fail, isCode, publicError } from '../core/errors.js';
 import { YingmanClient } from './client.js';
 import { loadStory } from '../core/project.js';
-import { YM_LEGACY } from '../seedance/request.js';
+import { isLegacyNzt, YM_LEGACY } from '../seedance/request.js';
 import { batchAttempt, batchAuthorized, fixedVersions, lockRequests, readPlan, savedAcceptance, stateFor,
   submissionChain, unattemptedYingman, unverifiedYingmanTask, type SeedPlan, type State } from '../seedance/store.js';
-import { collectYingmanOperation, recoverSubmissionRecord, recoverYingmanHistory } from '../seedance/run.js';
+import { costPause } from '../zhiying/cost.js';
+import { originalNext, collectYingmanOperation, recoverSubmissionRecord, recoverYingmanHistory } from '../seedance/run.js';
 
 export async function collectionCatalog(root:string,story:Story){
   return {episodes:(await yingmanHistory(root,story,true)).episodes};
@@ -33,14 +34,15 @@ export async function submissionAttempts(root:string,plan:SeedPlan,bookings?:Sta
       lease=await lockRequests(root,[item.requestHash],0);
       const pin=await batchAttempt(root,plan,item),head=await stateFor(root,plan,item);
       operationId=head?.operationId??pin?.operationId;
-      const {chain,conflict}=await submissionChain(root,plan,item,pin,head);
+      const {chain,conflict}=await submissionChain(root,plan,item,pin,head,plan.provider==='zhiying'&&!!pin&&
+        (!!head?.retryOf||!!pin.successorId||booked.some(j=>j.requestHash===item.requestHash)));
       const orphan=booked.find(j=>j.requestHash===item.requestHash&&!chain.some(node=>node.operationId===j.operationId));
       if(conflict||orphan){
         operationId=conflict??orphan!.operationId;
         fail('RETRY_CONFLICT','原批次的双向授权链不完整：'+operationId);
       }
       const noteUnsent=()=>{
-        if(plan.model===YM_LEGACY)held.push({...row,operationId,reason:'旧型号已停用，此段未发，请重新点名生成。'});
+        if(plan.model===YM_LEGACY||isLegacyNzt(plan.model))held.push({...row,operationId,reason:'旧型号已停用，此段未发，请重新点名生成。'});
         else unfinished=true;
       };
       if(!chain.length){noteUnsent();continue;}
@@ -70,9 +72,13 @@ export async function unfinishedSubmissions(root:string){
   const pending=[],held=[],bookings=await bookedRetries(root);
   for(const id of await recordIds(root,'authorizations')){
     const plan=await readPlan(root,id);
-    if(plan.provider!=='nzt'&&plan.route!=='auto'||!await batchAuthorized(root,plan,false))continue;
+    if(plan.provider!=='nzt'&&plan.provider!=='zhiying'&&plan.route!=='auto'||!await batchAuthorized(root,plan,false))continue;
     const snapshot=await submissionAttempts(root,plan,bookings);
-    if(snapshot.unfinished)pending.push({batchId:id,model:plan.model,scopeHash:plan.scopeHash});
+    if(snapshot.unfinished){
+      const pause=plan.provider==='zhiying'?await costPause(root,plan):undefined;
+      pending.push({batchId:id,model:plan.model,scopeHash:plan.scopeHash,...(pause?{costPause:pause}:{})});
+      if(pause)held.push({batchId:id,operationId:pause.operationId,reason:'超出授权费用，须核对后明确授权剩余段。',costPause:pause});
+    }
     held.push(...snapshot.held);
   }
   return {pending,held};
@@ -91,7 +97,7 @@ export async function collectYingman(root:string,scope:CollectScope,unified=fals
   const story=await loadStory(root);
   const selected=scope.selection===undefined?undefined:parse(Selection,scope.selection).episodes;
   const filterPlan=scope.batch?await readPlan(root,scope.batch):undefined;
-  if(filterPlan&&filterPlan.provider!=='yingman'&&!(unified&&filterPlan.provider==='nzt'))fail('BATCH_SCOPE','请指定萤漫批次。');
+  if(filterPlan&&filterPlan.provider!=='yingman'&&!(unified&&(filterPlan.provider==='nzt'||filterPlan.provider==='zhiying')))fail('BATCH_SCOPE','请指定萤漫批次。');
   const history=await yingmanHistory(root,story,unified);
   let exact:State|undefined;
   if(scope.operation)exact=history.jobs.get(scope.operation);
@@ -129,7 +135,7 @@ export async function collectYingman(root:string,scope:CollectScope,unified=fals
       const pins=history.bindings.filter(forRow);
       const boundId=filterPlan?pins.find(b=>b.batchId===filterPlan.batchId)?.operationId:undefined;
       const targetId=exact?.operationId??boundId;
-      const damaged=history.issues.filter(i=>forRow(i)&&(!targetId||!i.operationId||i.operationId===targetId));
+      const damaged=history.issues.filter(i=>forRow(i)&&!(targetId&&i.issue.code==='SOURCE_AMBIGUOUS')&&(!targetId||!i.operationId||i.operationId===targetId));
       if(damaged.length){
         segments.push({...row,status:'blocked',operationId:damaged[0]!.operationId,issue:damaged[0]!.issue,records:damaged});continue;
       }
@@ -224,11 +230,12 @@ export async function collectYingman(root:string,scope:CollectScope,unified=fals
   const labels:Record<string,string>={prepared:'未提交',queued:'已受理，排队中',running:'仍在生成',submit_unknown:'受理待查',
     query_unknown:'原单状态待核实',failed:'生成失败',cancelled:'已取消',downloaded:'已收片',generated:'原片待恢复',
     blocked:'请核对本段记录',ownership_review:'原片归属待核对',version_order_unknown:'历史版次先后待核对',outside_batch:'原批次范围外'};
-  const resultRows=segments.map(s=>({...s,statusText:('issue' in s&&s.issue&&/^(?:OUTPUT_|DOWNLOAD_|VIDEO_|YINGMAN_EXPIRED)/u.test(s.issue.code))
+  const resultRows=segments.map(s=>({...s,...('taskId' in s&&s.taskId&&s.status!=='blocked'&&s.status!=='ownership_review'?
+    {submission:'复用原单',next:originalNext(s.status,true,'output' in s&&!!s.output)}:{}),statusText:('rawStatus' in s&&s.rawStatus==='review'&&s.status==='running')?'平台待确认':('issue' in s&&s.issue&&/^(?:OUTPUT_|DOWNLOAD_|VIDEO_|YINGMAN_EXPIRED)/u.test(s.issue.code))
     ?'原片待恢复':'submission' in s&&s.submission==='拒收'?'拒收':labels[s.status]??s.status}));
   const unfinished=new Set(segments.filter(s=>!('output' in s&&s.output)).map(s=>s.episodeId+'/'+s.segmentId));
   const delivered=rows.length-unfinished.size;
   const state=delivered===rows.length?'complete':'partial';
   return {exitCode:segments.some(s=>'issue' in s&&s.issue)?2:0,data:{provider:unified?'seedance':'yingman',projectId:story.projectId,root,state,
-    total:rows.length,delivered,segments:resultRows,reminders,exceptions,submissions,unlocated:history.issues.filter(i=>!i.episodeId)}};
+    total:rows.length,delivered,accepted:0,newlyAccepted:0,reused:resultRows.filter(s=>s.submission==='复用原单').length,segments:resultRows,reminders,exceptions,submissions,unlocated:history.issues.filter(i=>!i.episodeId)}};
 }

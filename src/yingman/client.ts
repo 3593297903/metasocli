@@ -9,7 +9,7 @@ import { TaskId } from '../contracts/task.js';
 import { seedCounts } from '../contracts/story.js';
 import { canonicalSha256, sha256Hex } from '../storage/canonical.js';
 import { publicHttps, type Fetch } from '../metaso/transport.js';
-import { SeedClient, ApiError, diagnostic, rejectedAsset } from '../seedance/client.js';
+import { SeedClient, ApiError, checkTaskEcho, videoReason, rejectedAsset } from '../seedance/client.js';
 import { YM, YM_LEGACY, isYingman, maxReferenceIssue, minimumSeconds, extension, verifiedFiles, type YingmanModel, type Model, type Request } from '../seedance/request.js';
 import { markGenerating, type Entry, type State } from '../seedance/store.js';
 import { loadYingmanApiKey } from './credentials.js';
@@ -83,6 +83,12 @@ const positive=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeIntege
 // Nearest integer millisecond, positive half ties round up.
 export const durationMs=(seconds:number)=>Math.round(seconds*1000);
 const samePrompt=(a:string,b:string)=>a.replaceAll('\r\n','\n')===b.replaceAll('\r\n','\n');
+function checkLocation(value:string,raw:unknown){
+  const parsed=response.safeParse(raw);
+  if(!parsed.success)fail('SEED_CONTRACT','萤漫任务号或地址异常。');
+  const path='/v1/videos/'+parsed.data.id;
+  if(value!==path&&value!==origin+path)fail('SEED_CONTRACT','萤漫任务地址与任务号冲突。');
+}
 function requestConflict(data:Observation,r:Request,checkPrompt=true){
   return (checkPrompt&&data.prompt!==undefined&&!samePrompt(data.prompt,r.prompt))||(data.seconds!==undefined&&data.seconds!==r.duration)||
     (data.size!==undefined&&data.size!==size);
@@ -193,12 +199,13 @@ export class YingmanClient extends SeedClient {
     const request=grant.request;
     await markGenerating(grant.root,job);
     const raw=await this.json(api+'videos',
-      {method:'POST',body:payload.body,headers:{'Content-Type':payload.type}},true);
+      {method:'POST',body:payload.body,headers:{'Content-Type':payload.type}},true,checkLocation,request.prompt);
     const d=z.object({id:TaskId,model:z.literal(model).optional(),prompt:z.unknown().optional(),error:z.unknown().optional(),status:z.unknown().optional(),
       accepted:z.boolean().optional(),success:z.boolean().optional(),created:z.boolean().optional(),task_id:TaskId.optional(),video_id:TaskId.optional()}).safeParse(raw);
     if(!d.success||d.data.id===this.key||d.data.error!=null||d.data.accepted===false||d.data.success===false||d.data.created===false||
-       d.data.status==='rejected'||d.data.status==='error'||(d.data.task_id&&d.data.task_id!==d.data.id)||(d.data.video_id&&d.data.video_id!==d.data.id))
+       d.data.status!=null&&!['queued','in_progress','completed'].includes(String(d.data.status)))
       fail('SEED_CONTRACT','创建回执缺失或冲突。');
+    checkTaskEcho(raw as Record<string,unknown>,d.data.id,false,'/v1/videos/'+d.data.id,origin);
     const echoedPrompt=d.data.prompt;
     const hasPromptText=typeof echoedPrompt==='string'&&/\S/u.test(echoedPrompt);
     if(hasPromptText&&!samePrompt(echoedPrompt,request.prompt))
@@ -208,11 +215,15 @@ export class YingmanClient extends SeedClient {
     return d.data.id;
   }
   override async query(id:string,model:Model,attach=false,r?:Request,job?:State,bindings?:Entry['bindings']){
-    const result=response.safeParse(await this.json(api+'videos/'+encodeURIComponent(id),{method:'GET'}));
+    const result=response.safeParse(await this.json(api+'videos/'+encodeURIComponent(id),{method:'GET'},false,checkLocation));
     if(!result.success)fail('SEED_CONTRACT','萤漫查询回执格式错误。');
     const d=result.data;
-    if(d.id!==id||d.model!==model||!d.status||!['queued','in_progress','completed','failed'].includes(d.status))
+    if(d.id!==id||d.model!==model||!d.status||!['queued','in_progress','completed','failed','canceled','cancelled'].includes(d.status))
       fail('SEED_CONTRACT','萤漫任务号、型号或状态未核实。');
+    const terminal=['failed','canceled','cancelled'].includes(d.status);
+    checkTaskEcho(d,id,terminal,'/v1/videos/'+id,origin);
+    if(!terminal&&(d.error!=null||d.code!=null&&![0,200,'0','200'].includes(d.code as number)))
+      fail('SEED_CONTRACT','萤漫回执中的状态与错误冲突。');
     if(r&&d.prompt&&/\S/u.test(d.prompt)&&!samePrompt(d.prompt,r.prompt))
       fail('SEED_CONTRACT','查询回执中的提示词与本段实发内容不符，未取片。');
     const mismatch=!!(r&&requestConflict(d,r));
@@ -232,7 +243,9 @@ export class YingmanClient extends SeedClient {
       const stamp=typeof d.completed_at==='number'?d.completed_at*1000:typeof d.completed_at==='string'?Date.parse(d.completed_at):NaN;
       if(Number.isFinite(stamp)&&stamp>0&&stamp<=Date.now())job.completedAt=new Date(stamp).toISOString();
     }
-    return {status:d.status,url:undefined,reason:diagnostic(d.error,this.key).slice(0,350)};
+    const status=d.status==='canceled'?'cancelled':d.status;
+    const reason=videoReason(d.error??d.reason??d.message,this.key,r?.prompt);
+    return {status,url:undefined,reason:reason||(status==='failed'?'平台生成失败':status==='cancelled'?'平台已取消':'')};
   }
   override content(id:string){return api+'videos/'+encodeURIComponent(id)+'/content';}
   override download:Fetch=(url,init)=>{

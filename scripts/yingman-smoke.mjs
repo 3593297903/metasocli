@@ -7,6 +7,7 @@ import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import * as fs from 'node:fs/promises';
 import {runCli} from '../dist/cli/main.js';
+import {syntheticThread,withSyntheticTurns} from './seedance-turn-fixture.mjs';
 import {YM,YM_LEGACY,YM_SECONDS} from '../dist/seedance/request.js';
 import {randomUUID} from 'node:crypto';
 import {seedOperation,prepare,initial,save,receipt,seedPath,batchAttempt,readPlan} from '../dist/seedance/store.js';
@@ -18,6 +19,7 @@ import {png, workflowFixture} from './image-workflow-fixture.mjs';
 import {tmpdir} from 'node:os';
 
 const base=resolve(process.argv[2]??'.work/ymBD');
+delete process.env.CODEX_THREAD_ID;
 await fs.mkdir(base,{recursive:true});
 const work=await fs.mkdtemp(join(base,'http-')),key='fixture-only-local-secret';
 const ff=process.env.METASOCLI_FFMPEG??'ffmpeg';
@@ -32,7 +34,7 @@ for(const [name,duration,sound,shape] of [['4',4,true],['5',5,true],['6',6,true]
  clips[name]=await fs.readFile(path);
 }
 const measured=join(work,'30.042.mp4');
-execFileSync(ff,['-nostdin','-v','error','-f','lavfi','-i','color=c=blue:s=720x1280:r=24',
+execFileSync(ff,['-nostdin','-v','error','-filter_threads','1','-f','lavfi','-i','color=c=blue:s=720x1280:r=24:d=30.041',
  '-f','lavfi','-i','sine=duration=30:sample_rate=16000','-frames:v','721','-c:v','libx264','-preset','ultrafast','-threads','2','-c:a','aac',measured],{windowsHide:true});
 clips.measured=await fs.readFile(measured);
 clips.corrupt=Buffer.from('invalid');
@@ -179,7 +181,7 @@ const emptyCLI=join(emptyInstall,'dist/cli/main.js');
 for(const pkg of ['zod','yaml','undici'])await fs.cp(join('node_modules',pkg),join(emptyInstall,'node_modules',pkg),{recursive:true});
 async function child(args,script='dist/cli/main.js',extra={},cwd=process.cwd()){
  const before=orders.length;
- const env={...process.env,NODE_OPTIONS:'--import='+pathToFileURL(preload).href,...extra};
+ const env=withSyntheticTurns({...process.env,NODE_OPTIONS:'--import='+pathToFileURL(preload).href,...extra},extra.TEST_TURN_PAIR?extra:undefined);
  const {stdout,stderr,code}=await promisify(execFile)(process.execPath,[resolve(script),...args],{env,cwd,windowsHide:true,timeout:150000,maxBuffer:8*1024*1024}).catch(e=>{
    if(e.code===2||(e.code===1&&e.stdout?.trim().startsWith('{')&&JSON.parse(e.stdout).error))return e;throw e;
  });
@@ -302,7 +304,11 @@ try{
    if(n===7){
      const packet={message:'生成第16集第1段',entry:'ym2',intent:'generate',root:f.root,selection:f.path,prior:{root:f.root,message:'$ym2.5sd720p9:16'}};
      const path=join(f.root,'packet.json');await fs.writeFile(path,JSON.stringify(packet));
-     const accepted=await child([path],'scripts/seedance-skill.mjs',{},f.root);
+     assert.equal((await child([path],'scripts/seedance-skill.mjs',{},f.root)).status,'no_submission');
+     const turn=syntheticThread(),trigger=packet.prior.message;
+     packet.prior=(await say(f,trigger,'select',{},turn(trigger))).prior;
+     await fs.writeFile(path,JSON.stringify(packet));
+     const accepted=await child([path],'scripts/seedance-skill.mjs',turn(packet.message),f.root);
      assert.equal(accepted.state,'submitted');assert.equal(calls.length,before+1);
      result=await child(['yingman','collect','--root',f.root,'--selection',f.path]);
    }else result=await create(f);
@@ -815,10 +821,10 @@ try{
    await assert.rejects(say(f,'生成第一集的视频','generate',{},await crashAt('seedance/run','submitted.add(key);')),{code:83});
    assert.equal(orders.filter(o=>o.scenario===c.name).length,1);
    const resumed=await say(f,'继续提交上次批次中剩余的段','continue');
-   assert.equal(resumed.accepted,3);assert.equal(resumed.state,'submitted');
+   assert.equal(resumed.accepted,2);assert.equal(resumed.reused,1);assert.equal(resumed.state,'submitted');
    assert.equal(calls.filter(x=>x.scenario===c.name).at(-1).method,'POST');
    assert.equal(received(),0);
-   const before=calls.length;assert.equal((await say(f,'生成第一集的视频','generate')).accepted,3);
+   const before=calls.length;const replayed=await say(f,'生成第一集的视频','generate');assert.equal(replayed.accepted,0);assert.equal(replayed.reused,3);
    assert.equal(calls.length,before);c.details={resumed,firstPosts:1,resumePosts:2,repeatPosts:0};
  });
  await test('receipt-interruption',1,async()=>{
@@ -826,7 +832,7 @@ try{
    await assert.rejects(say(f,'生成第16集第1段','generate',{},await crashAt('seedance/store','await writeJson(link, job.operationId);')),{code:83});
    const before=calls.length;
    const repaired=row(await say(f,'生成第16集第1段','generate'));
-   assert.equal(repaired.submission,'已受理');assert.equal(calls.length,before);
+   assert.equal(repaired.submission,'复用原单');assert.equal(calls.length,before);
    assert.equal(done(await say(f,'取回第16集第1段','collect')).taskId,repaired.taskId);
    c.details={operation:repaired.operationId,task:repaired.taskId,recoveryPosts:0};
  });
@@ -883,7 +889,7 @@ try{
      assert.equal((await say(f,text,'generate')).status,'no_submission');
    const initial=row(await say(f,'生成第一集第一段视频','generate'));
    const out=await say(f,'生成第一集至第十六集的视频','generate');
-   assert.equal(out.accepted,18);assert.equal(out.segments[0].operationId,initial.operationId);
+   assert.equal(out.accepted,17);assert.equal(out.reused,1);assert.equal(out.segments[0].operationId,initial.operationId);
    const expected=out.segments.map(s=>s.episodeId+'/'+s.segmentId);
    assert.deepEqual(orders.slice(before).map(o=>o.fields.prompt),out.segments.map(s=>s.request.prompt));
    assert.equal(orders[before].files[0].sha256,hash(png(77)));
@@ -896,7 +902,7 @@ try{
  await test('missing-asset-and-recovery',1,async()=>{
    const f=await fixture(1);await choose(f);await fs.rename(join(f.root,'file0.png'),join(f.root,'unused.png'));
    const result=await say(f,'生成第十六集的视频','generate');assert.equal(result.total,2);assert.equal(result.accepted,1);
-   assert.deepEqual(result.segments.map(s=>s.submission),['未提交','已受理']);assert.equal(result.counts['未提交'],1);
+   assert.deepEqual(result.segments.map(s=>s.submission),['预检跳过','已受理']);assert.equal(result.counts['预检跳过'],1);
    const progress=await say(f,'取回第16集','collect');
    assert.ok(!progress.segments[0].output);assert.ok(progress.segments[1].output);
    c.details={counts:result.counts,selected:result.segments.map(s=>({id:s.segmentId,issue:s.issue,taskId:s.taskId}))};
@@ -962,7 +968,7 @@ try{
    assert.deepEqual(calls.slice(start).map(r=>r.method),['POST','POST','POST']);
    const count=calls.length;
    const again=await child([...flags(f),'--batch',result.batchId,'--expect-scope',result.scopeHash,'--confirm','--submit-only','--continue-submission']);
-   assert.equal(again.accepted,3);assert.equal(calls.length,count);
+   assert.equal(again.accepted,0);assert.equal(again.reused,3);assert.equal(calls.length,count);
    c.details={checkpoint,segments:result.segments.map(({segmentId,operationId,taskId,counts})=>({segmentId,operationId,taskId,counts})),
      submitQueries:0,submitDownloads:0,reopenPosts:0};
  });
@@ -1061,11 +1067,11 @@ try{
    const partial=await say(f,'生成第一集的视频','generate');
    assert.deepEqual(partial.segments.map(s=>s.submission),['已受理','拒收','未提交']);
    assert.ok(Date.parse(partial.retryAfterAt)>Date.now()+90000);assert.equal(attempts().length,2);
-   const cooling=await say(f,more,'continue');assert.equal(cooling.accepted,1);assert.equal(attempts().length,2);
+   const cooling=await say(f,more,'continue');assert.equal(cooling.accepted,0);assert.equal(cooling.reused,1);assert.equal(attempts().length,2);
    const secondStory=await fixture(0,5,false,'-other');await choose(secondStory);
    const blocked=await say(secondStory,'生成第16集第1段','generate');assert.equal(blocked.accepted,0);assert.equal(attempts().length,2);
    const concurrent=await Promise.all([say(f,more,'continue',{},advanced),say(f,more,'continue',{},advanced)]);
-   const resumed=concurrent.find(r=>r.accepted===2);assert.ok(resumed,JSON.stringify(concurrent));
+   const resumed=concurrent.find(r=>r.accepted===1&&r.reused===1);assert.ok(resumed,JSON.stringify(concurrent));
    assert.equal(partial.segments[1].operationId,resumed.segments[1].operationId);
    const seen=attempts();assert.deepEqual(seen.map(o=>o.http),[200,429,200]);
    assert.deepEqual(createCounts(seen,['s01','s02','s03']),[1,1,1]);
@@ -1125,7 +1131,7 @@ try{
    const reselected=row(await say(f,'生成第16集第1段','generate'));
    const resumed=await say(f,more,'continue');assert.equal(resumed.status,'no_pending_submission');
    const result=row(await child([...frozen(f,first),'--continue-submission']));
-   assert.equal(result.submission,mode==='durable'?'已受理':'受理待查');
+   assert.equal(result.submission,mode==='durable'?'复用原单':'受理待查');
    assert.equal(result.operationId,original);assert.equal(reselected.operationId,original);assert.equal(orders.length,before);
    if(mode==='durable')assert.equal(result.taskId,remote);
    c.details={original,remote,legacyEvidence:old.lastError,result:brief(result),upgradePosts:0};
@@ -1141,7 +1147,7 @@ try{
    const b=row(await retry(f,plan,a.operationId));assert.equal(b.submission,'拒收');
    assert.equal(b.retryOf,a.operationId);assert.equal((await batchAttempt(f.root,plan,plan.items[0])).operationId,a.operationId);
    c.onPost=undefined;
-   const withPending=await say(f,more,'continue');assert.equal(withPending.accepted,2);
+   const withPending=await say(f,more,'continue');assert.equal(withPending.accepted,1);assert.equal(withPending.reused,1);
    const withoutPending=await say(f,more,'continue');assert.equal(withoutPending.status,'no_pending_submission');
    for(const out of [withPending,withoutPending]){
      assert.ok(out.held.some(r=>r.operationId===b.operationId&&r.retryOf===a.operationId&&r.reason==='拒收'&&r.issue.message.includes('参考素材被拒收')));

@@ -25,12 +25,15 @@ import { createBatchPlan, batchStatus, loadBatch, loadBatchRun } from '../jobs/b
 import { runBatch, authorizeBatchRetry } from '../jobs/batch.js';
 import { executeVideo, type VideoWorkflowDependencies } from '../jobs/video-workflow.js';
 import { runVideo } from '../jobs/video-run.js';
+import { ZhiyingClient } from '../zhiying/client.js';
+import { zhiyingCredentialStatus } from '../zhiying/credentials.js';
+import { ZY, isZyModel } from '../zhiying/models.js';
 import { YingmanClient } from '../yingman/client.js';
 import { yingmanCredentialStatus } from '../yingman/credentials.js';
 import { collectYingman } from '../yingman/collection.js';
 import { NztClient } from '../niuzhatian/client.js';
 import { nztCredentialStatus } from '../niuzhatian/credentials.js';
-import { NZT, YM, isYingman, yingmanBilling } from '../seedance/request.js';
+import { NZT, isNztModel, YM, isYingman, yingmanBilling } from '../seedance/request.js';
 import { localYingmanStatus, attachSeedTask, runSeedance } from '../seedance/run.js';
 import { seedChecklist } from '../seedance/checklist.js';
 import { readPlan, hasSeedPlan, seedOperation } from '../seedance/store.js';
@@ -44,7 +47,7 @@ import { readImageJob } from '../images/store.js';
 import { prepareImages } from '../images/preparation.js';
 import { collectImages, imageSummary, imageBlockerCategory } from '../images/reporting.js';
 
-const VERSION = '0.2.6';
+const VERSION = '0.2.7';
 
 export const HELP = `metasocli ${VERSION} — independent Metaso MiniMax-H3 and Seedance 2.5 CLI
 All story commands require --root <dedicated-story-directory>.
@@ -73,8 +76,10 @@ prompts replace --root <path> --episode <existing-id> --segment <existing-id> --
                 [--expected-sha256 <raw-file-hash>] [--expected-prompt-hash <old-normalized-hash>] [--narration-cues <json>]
   One local text replacement; no generation, credential loading, media scan or shared ledger access.
 assets list     --root <path>
+zhiying auth-status [--remote]
+video run --root <path> --provider zhiying --model <${ZY.options.join('|')}> (--episodes <ids> | --batch <id> --expect-scope <hash> --submit-only --confirm [--continue-submission [--review-cost <hash> --authorization-id <uuid>] | --new-version --authorization-id <uuid> | --retry-of <operation> [--accept-unknown-result]])
 nzt auth-status [--remote]
-video run --root <path> --provider nzt --model sd-2.5-fullblood (--episodes <ids> | --batch <id> --expect-scope <hash> --submit-only --confirm)
+video run --root <path> --provider nzt [--model m-1b16a005c2|m-4ba856d394] (--episodes <ids> | --batch <id> --expect-scope <hash> --submit-only --confirm)
 seedance collect --root <path> (--episodes <ids>|--selection <json>|--operation <id>|--task <taskId>) [--version N|--all-versions] [--wait]
 yingman auth-status [--remote] [--model <Yingman model ID>]    Optional read-only account check, platform auto-routing and billing. No price or balance precheck during generation.
 yingman checklist --root <path> --episode <id> [--segments <ordered,ids>]
@@ -154,6 +159,7 @@ function durationNumber(values: Record<string, Value>): number {
 }
 const flags: Record<string, { strings?: string[]; booleans?: string[] }> = {
   'yingman auth-status':{strings:['model'],booleans:['remote']}, 'yingman checklist':{strings:['episode','segments']}, 'auth status': {}, 'seedance checklist': {strings:['episode']},
+  'zhiying auth-status':{booleans:['remote']},
   'nzt auth-status':{booleans:['remote']},
   'seedance collect':{strings:['episodes','selection','operation','task','batch','version'],booleans:['wait','all-versions']},
   'yingman collect':{strings:['episodes','selection','operation','task','batch','version'],booleans:['wait','all-versions']},
@@ -171,7 +177,7 @@ const flags: Record<string, { strings?: string[]; booleans?: string[] }> = {
   'batch retry': { strings: ['batch', 'operation', 'max-polls', 'poll-ms', 'scheduler-wait-ms', 'capacity-wait-ms', 'capacity-poll-ms'], booleans: ['confirm', 'accept-unknown-result'] },
   'batch status': { strings: ['batch'] }, 'batch register': {},
   'video execute': { strings:['batch','selection','episodes','concurrency','expect-scope','max-polls','poll-ms','scheduler-wait-ms','capacity-wait-ms','capacity-poll-ms'], booleans:['confirm','verify-av'] },
-  'video run': { strings:['provider','model','batch','selection','episodes','concurrency','expect-scope','max-polls','poll-ms','scheduler-wait-ms','capacity-wait-ms','capacity-poll-ms','retry-of','delivery-root'], booleans:['confirm','verify-av','accept-unknown-result','submit-only','continue-submission','new-version'] },
+  'video run': { strings:['provider','model','batch','selection','episodes','concurrency','expect-scope','max-polls','poll-ms','scheduler-wait-ms','capacity-wait-ms','capacity-poll-ms','retry-of','delivery-root','authorization-id','review-cost'], booleans:['confirm','verify-av','accept-unknown-result','submit-only','continue-submission','new-version'] },
   'images auth-status': {},
   'images prepare': { strings:['batch','preparation','python'] },
   'images collect': { strings:['preparation','python'] },
@@ -200,7 +206,7 @@ export async function runCli(args: string[], injected?: VideoWorkflowDependencie
   try {
     if (!args.length || args.includes('--help') || args[0] === 'help') return { exitCode: 0, data: HELP };
     if (args[0] === '--version') return { exitCode: 0, data: VERSION };
-    const count = ['assets', 'auth', 'batch', 'images', 'video', 'prompts','seedance','yingman','nzt'].includes(args[0] ?? '') ? 2 : 1, command = args.slice(0, count).join(' '), spec = flags[command];
+    const count = ['assets', 'auth', 'batch', 'images', 'video', 'prompts','seedance','yingman','nzt','zhiying'].includes(args[0] ?? '') ? 2 : 1, command = args.slice(0, count).join(' '), spec = flags[command];
     if (!spec) fail('CLI_ARGUMENT', 'Unknown command. Run --help.');
     const options: Record<string, { type: 'string' | 'boolean' }> = { root: { type: 'string' }, json: { type: 'boolean' } };
     if (command !== 'prompts replace') options['runtime-dir'] = { type: 'string' };
@@ -216,6 +222,11 @@ export async function runCli(args: string[], injected?: VideoWorkflowDependencie
       v = parsed.values as Record<string, Value>;
     }
     catch { return fail('CLI_ARGUMENT', 'Invalid command options. Run --help; values and secrets are not echoed.'); }
+    if(command==='zhiying auth-status'){
+      const config=await zhiyingCredentialStatus();
+      const diagnostics=v.remote&&config.configured?await (await ZhiyingClient.configured()).diagnostics():undefined;
+      return {exitCode:v.remote&&!config.configured?2:0,data:{...config,models:ZY.options,diagnostics,liveGenerationVerified:false}};
+    }
     if(command==='nzt auth-status'){
       const config=await nztCredentialStatus();
       const diagnostics=v.remote&&config.configured?await (await NztClient.configured()).diagnostics():undefined;
@@ -298,13 +309,23 @@ export async function runCli(args: string[], injected?: VideoWorkflowDependencie
         confirm:v.confirm===true,verifyAv:v['verify-av']===true,
         options:{...pollOptions(v),...capacityOptions(v),schedulerWaitMs:number(v,'scheduler-wait-ms')}
       };
-      if(v.provider==='nzt'||v.model===NZT){
-        if(command!=='video run'||v.provider!=='nzt'||v.model!==undefined&&v.model!==NZT)
-          fail('CLI_ARGUMENT','TT 请使用 --provider nzt --model sd-2.5-fullblood。');
-        v.model=NZT;
+      if(v['review-cost']!==undefined&&(v.provider!=='zhiying'||!v['continue-submission']||!v['authorization-id']||v['new-version']||v['retry-of']))
+        fail('CLI_ARGUMENT','复核费用需要原智赢批次、明确续发和独立授权 ID。');
+      if(v['authorization-id']!==undefined&&(v.provider!=='zhiying'||!v['new-version']&&!v['review-cost']))
+        fail('CLI_ARGUMENT','授权 ID 只能用于智赢明确另做一版或复核超价后续发。');
+      if(v.provider==='zhiying'||isZyModel(v.model)){
+        const model=v.model??(input.batch?(await readPlan(root,input.batch)).model:undefined);
+        if(command!=='video run'||v.provider!=='zhiying'||!isZyModel(model))
+          fail('CLI_ARGUMENT','智赢需指定 --provider zhiying 和准确专线型号。');
+        v.model=model;
+      }else if(v.provider==='nzt'||isNztModel(v.model)){
+        const model=v.model??(input.batch?(await readPlan(root,input.batch)).model:NZT);
+        if(command!=='video run'||v.provider!=='nzt'||!isNztModel(model))
+          fail('CLI_ARGUMENT','牛炸天请使用 --provider nzt 和对应的狗子 2.5 或 Wan 3 型号。');
+        v.model=model;
       }else if(v.provider!==undefined && (v.provider!=='yingman'||(v.model!==undefined&&!isYingman(v.model))) ||
          isYingman(v.model)&&v.provider!=='yingman')fail('CLI_ARGUMENT','Use --provider yingman with seedance-2.5-max or guan-seedance-2.5.');
-      if(v['new-version']&&!v['submit-only']||v['submit-only']&&(v.provider!=='yingman'&&v.provider!=='nzt'||!v.batch||!v['expect-scope']||!v.confirm)||
+      if(v['new-version']&&!v['submit-only']||v['submit-only']&&(v.provider!=='yingman'&&v.provider!=='nzt'&&v.provider!=='zhiying'||!v.batch||!v['expect-scope']||!v.confirm)||
         (v['continue-submission']||v['delivery-root'])&&!v['submit-only'])fail('CLI_ARGUMENT','提交即返回需要原平台批次、范围哈希和确认。');
       if(v.provider==='yingman'&&v.model===undefined){
         const model=input.batch?(await readPlan(root,input.batch)).model:YM;
@@ -314,7 +335,7 @@ export async function runCli(args: string[], injected?: VideoWorkflowDependencie
       if(command==='video run' && (v.model!==undefined || (input.batch && await hasSeedPlan(root,input.batch)))) {
         if(v['accept-unknown-result']&&!v['retry-of'])fail('CLI_ARGUMENT','An unknown retry must name its original operation.');
         return await runSeedance(root,{...input,model:v.model as string|undefined,runtime:v['runtime-dir'] as string|undefined,...pollOptions(v),...capacityOptions(v),
-          another:v['new-version']===true,submitOnly:v['submit-only']===true,continueSubmission:v['continue-submission']===true,deliveryRoot:v['delivery-root'] as string|undefined,
+          reviewCost:v['review-cost'] as string|undefined,authorizationId:v['authorization-id'] as string|undefined,another:v['new-version']===true,submitOnly:v['submit-only']===true,continueSubmission:v['continue-submission']===true,deliveryRoot:v['delivery-root'] as string|undefined,
           retryOf:v['retry-of'] as string|undefined,acceptUnknown:v['accept-unknown-result']===true});
       }
       if(v['retry-of']||v['accept-unknown-result'])fail('CLI_ARGUMENT','Use the original H3 retry command for a Metaso operation.');
@@ -384,7 +405,7 @@ export async function runCli(args: string[], injected?: VideoWorkflowDependencie
       const job=await seedOperation(root,v.operation);
       if(job){
         if(command==='attach-task')return {exitCode:0,data:await attachSeedTask(root,job,required(v,'task'),v['confirm-task-link']===true,v['runtime-dir'] as string|undefined)};
-        if(command==='status'&&!v.remote)return {exitCode:0,data:job.provider==='yingman'||job.provider==='nzt'?await localYingmanStatus(root,job):job};
+        if(command==='status'&&!v.remote)return {exitCode:0,data:job.provider==='yingman'||job.provider==='nzt'||job.provider==='zhiying'?await localYingmanStatus(root,job):job};
         return await runSeedance(root,{batch:job.planId,operation:job.operationId,confirm:true,verifyAv:false,
           runtime:v['runtime-dir'] as string|undefined,...pollOptions(v),...(['status','download'].includes(command)?{maxPolls:1}:{}),observeOnly:command==='status',recheck:command==='status'||command==='resume'?command:undefined});
       }
