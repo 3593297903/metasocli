@@ -1,6 +1,8 @@
 # metasocli
 
-当前版本为 `0.2.7`。萤漫按次、按秒，牛炸天狗子、Wan 3 和智赢四条专线共用准备入口。旧 TT、小月保留原单取片。[0.2.7 版本记录与升级](docs/VERSION_0.2.7.md) · [八个入口与订单恢复](docs/VIDEO_RECOVERY.md)
+当前版本为 `0.2.8`，修复了智赢本机密钥页点击保存后出现 `Denied` 的问题。已装好 0.2.7 的设备可直接[升级到 0.2.8](docs/VERSION_0.2.8.md)，无需重装 Skill 或重填已保存的密钥。
+
+萤漫按次、按秒，牛炸天狗子、Wan 3 和智赢四条专线共用准备入口。旧 TT、小月保留原单取片。[0.2.7 版本记录](docs/VERSION_0.2.7.md) · [八个入口与订单恢复](docs/VIDEO_RECOVERY.md)
 
 [0.2.6 版本记录](docs/VERSION_0.2.6.md) · [0.2.5 版本记录](docs/VERSION_0.2.5.md) · [0.2.4 版本记录](docs/VERSION_0.2.4.md) · [0.2.3 版本记录](docs/VERSION_0.2.3.md) · [0.2.2 版本记录](docs/VERSION_0.2.2.md) · [0.2.1 版本记录](docs/VERSION_0.2.1.md) · [0.2.0 版本记录](docs/VERSION_0.2.0.md) · [R3 视频容量与恢复](docs/VERSION_SNAPSHOT_20261109_CAPACITY_R3.md) · [一次视频流程](docs/VERSION_SNAPSHOT_20261107_VIDEO_RUN.md) · [一次换提示词](docs/VERSION_SNAPSHOT_20261107_PROMPT_REPLACEMENT.md) · [同 ID 换图](docs/VERSION_SNAPSHOT_20261107_IMAGE_REPLACEMENT.md)
 

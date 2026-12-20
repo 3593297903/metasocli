@@ -9,7 +9,8 @@ let origin, consumed = false;
 const server = createServer(async (req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Referrer-Policy', 'no-referrer');
+  // Preserve Origin on browser form POSTs without including the one-time path in Referer.
+  res.setHeader('Referrer-Policy', 'strict-origin');
   res.setHeader('Content-Security-Policy', "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
   res.setHeader('X-Content-Type-Options', 'nosniff');
   if (req.headers.host !== new URL(origin).host || req.url !== '/' + token || consumed) {

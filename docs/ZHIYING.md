@@ -15,7 +15,11 @@
 
 ## 首次配置和本地预览
 
-在本机安装根运行 `node D:/metasocli/scripts/connect-zhiying-local.mjs`，用浏览器打开终端输出的临时 `setupUrl`，在 10 分钟内填写智赢 Key。页面仅监听本机，保存后关闭。在 Windows 上凭据由当前用户加密保存在安装根的 `.local/zhiying-video-credentials.json`，已有文件不会被覆盖。也可在运行环境中预先设置独立变量 `METASOCLI_ZHIYING_VIDEO_API_KEY`，它优先于文件。不要把密钥写入故事、聊天、命令行参数或日志。
+在本机安装根运行 `node dist/cli/main.js zhiying auth-status`。如果 `configured` 为 `true`，可直接沿用现有配置。如果未配置，运行 `node scripts/connect-zhiying-local.mjs`，在这台电脑上打开本次输出的 `setupUrl`，10 分钟内填写智赢 Key 并点击「连接并加密保存」。看到「连接凭据已加密保存」后再查本机状态。此操作不验证远端权限。
+
+若在 v0.2.7 点击保存后看到 `Denied`，请先[升级到 v0.2.8](VERSION_0.2.8.md)。关闭旧页，按上面的步骤检查状态并按需生成新链接。旧页面仍使用原来的浏览器设置。
+
+页面仅监听本机，保存后关闭。在 Windows 上凭据由当前用户加密保存在安装根的 `.local/zhiying-video-credentials.json`，已有文件不会被覆盖。也可在运行环境中预先设置独立变量 `METASOCLI_ZHIYING_VIDEO_API_KEY`，它优先于文件。不要把密钥写入故事、聊天、命令行参数或日志。
 
 无密钥也能离线预览。下面的手打示例不上传或创建视频。
 
@@ -88,7 +92,7 @@ node $cli seedance collect --root . --operation <原操作号>
 
 ## 在其他设备安装
 
-从 v0.2.6 或更早的版本升级，请使用 [v0.2.7 完整升级步骤](VERSION_0.2.7.md)，同时更新狗子和 Wan 3。下方的局部刷新流程适用于已经安装这些入口的设备。
+已装好 v0.2.7 的设备只需执行 [v0.2.8 补丁升级](VERSION_0.2.8.md)。从 v0.2.6 或更早版本升级时，先完成 [v0.2.7 完整升级步骤](VERSION_0.2.7.md) 中的构建和入口安装，再升级至 v0.2.8 后配置智赢。下方的局部刷新流程仅供单独更新准备入口和智赢四项时使用。
 
 使用带这些改动的源码、Node.js 24 以上及本机 FFmpeg。进入自己的 metasocli 安装根，按项目锁文件安装依赖并构建。先核对目标路径和安装归属，保留原包装和启用状态，不覆盖自定义 Skill。全新机器需要共同准备入口时按项目[萤漫说明](YINGMAN.md)安装基础入口。已有兼容安装只刷新必要的准备包装和智赢四项。
 
